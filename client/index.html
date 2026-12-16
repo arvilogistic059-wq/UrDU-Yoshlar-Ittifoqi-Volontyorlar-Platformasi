@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>UrDU Yoshlar Ittifoqi — Volontyorlar Platformasi</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="navbar" id="navbar">
+    <div class="container nav-inner">
+      <a href="#home" class="brand" data-route="home">
+        <div class="brand-logo-wrap">
+          <img src="assets/urdu-logo.jpg" alt="UrDU Yoshlar Ittifoqi logosi" />
+        </div>
+        <div class="brand-text">
+          <span class="brand-title">UrDU Volontyor</span>
+          <span class="brand-sub">Yoshlar Ittifoqi</span>
+        </div>
+      </a>
+
+      <nav class="nav-links" id="navLinks">
+        <a href="#home" data-route="home" class="nav-link active">Bosh sahifa</a>
+        <a href="#events" data-route="events" class="nav-link">Tadbirlar</a>
+        <a href="#market" data-route="market" class="nav-link">Market</a>
+        <a href="#rating" data-route="rating" class="nav-link">Reyting</a>
+        <a href="#news" data-route="news" class="nav-link">Yangiliklar</a>
+        <a href="#resources" data-route="resources" class="nav-link">Qo'llanmalar</a>
+        <a href="#verify" data-route="verify" class="nav-link">Sertifikat tekshirish</a>
+        <a href="#contact" data-route="contact" class="nav-link">Aloqa</a>
+      </nav>
+
+      <div class="nav-actions" id="navActions"></div>
+
+      <button class="mobile-menu-btn" id="mobileMenuBtn" aria-label="Menyu">
+        <span></span><span></span><span></span>
+      </button>
+    </div>
+  </header>
+
+  <main id="appRoot"></main>
+
+  <footer class="footer">
+    <div class="container footer-grid">
+      <div class="footer-col">
+        <div class="brand footer-brand">
+          <div class="brand-logo-wrap">
+            <img src="assets/urdu-logo.jpg" alt="UrDU Yoshlar Ittifoqi" />
+          </div>
+          <div class="brand-text">
+            <span class="brand-title">UrDU Volontyor</span>
+            <span class="brand-sub">Urganch davlat universiteti</span>
+          </div>
+        </div>
+        <p class="footer-desc">Urganch davlat universiteti Yoshlar Ittifoqi boshlang'ich tashkilotining rasmiy talabalar volontyorlik platformasi. Ezgulik va tashabbus yo'lida birlashamiz.</p>
+      </div>
+      <div class="footer-col">
+        <h4>Bo'limlar</h4>
+        <ul>
+          <li><a href="#events" data-route="events">Tadbirlar va loyihalar</a></li>
+          <li><a href="#market" data-route="market">UrDU Coin Market</a></li>
+          <li><a href="#rating" data-route="rating">Volontyorlar reytingi</a></li>
+          <li><a href="#news" data-route="news">Yangiliklar</a></li>
+          <li><a href="#resources" data-route="resources">Foydali qo'llanmalar</a></li>
+          <li><a href="#verify" data-route="verify">Sertifikatni tekshirish</a></li>
+        </ul>
+      </div>
+      <div class="footer-col">
+        <h4>Bog'lanish</h4>
+        <ul id="footerContacts">
+          <li>Urganch sh., Hamid Olimjon ko'chasi, 14-uy</li>
+          <li>+998 (62) 224-67-00</li>
+          <li>yoshlar@urdu.uz</li>
+        </ul>
+      </div>
+    </div>
+    <div class="container footer-bottom">
+      <span>© 2026 UrDU Yoshlar Ittifoqi. Barcha huquqlar himoyalangan.</span>
+      <span>Urganch davlat universiteti talabalari uchun</span>
+    </div>
+  </footer>
+
+  <!-- Modal Container -->
+  <div class="modal-backdrop hidden" id="modalBackdrop">
+    <div class="modal-card" id="modalCard">
+      <button class="modal-close" id="modalClose" aria-label="Yopish">&times;</button>
+      <div id="modalBody"></div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
