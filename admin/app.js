@@ -169,6 +169,7 @@ async function adminLogin(e) {
 }
 
 function adminLogout() {
+  closeAdminMenu(false);
   state.token = "";
   state.admin = null;
   localStorage.removeItem("urdu_admin_token");
@@ -176,6 +177,7 @@ function adminLogout() {
 }
 
 async function loadTabData(tab) {
+  const fromMobileMenu = document.body.classList.contains("admin-menu-open");
   state.tab = tab;
   try {
     if (tab === "dashboard") {
@@ -200,6 +202,10 @@ async function loadTabData(tab) {
       [state.settings, state.logs] = await Promise.all([api("/api/admin/settings"), api("/api/admin/logs")]);
     }
     renderApp();
+    if (fromMobileMenu) {
+      window.scrollTo(0, 0);
+      document.querySelector(".topbar-heading h2")?.focus();
+    }
   } catch (err) {
     toast(err.message, true);
     if (err.message.includes("kirishingiz") || err.message.includes("huquqi")) adminLogout();
@@ -1180,6 +1186,7 @@ async function saveOrderStatus(e, id) {
 }
 
 function renderApp() {
+  document.body.classList.remove("admin-menu-open");
   const pendingCount = state.dashboard?.kpis?.pendingAppsCount || 0;
   const pendingOrdersCount = state.dashboard?.kpis?.pendingOrdersCount || 0;
   const newMsgCount = state.dashboard?.kpis?.newMessagesCount || 0;
@@ -1212,7 +1219,7 @@ function renderApp() {
 
   document.getElementById("adminRoot").innerHTML = `
     <div class="admin-layout">
-      <aside class="sidebar">
+      <aside class="sidebar" id="adminSidebar" aria-label="Admin menyusi">
         <div>
           <div class="sidebar-brand">
             <div class="logo-box"><img src="assets/urdu-logo.jpg" alt="UrDU" /></div>
@@ -1220,6 +1227,7 @@ function renderApp() {
               <div class="sidebar-title">UrDU Admin</div>
               <div class="sidebar-sub">Yoshlar Ittifoqi</div>
             </div>
+            <button class="sidebar-close" type="button" aria-label="Menyuni yopish" onclick="closeAdminMenu()">&times;</button>
           </div>
           <nav class="nav-menu">
             ${navItems.map(([key, label, cnt, ic]) => `
@@ -1230,25 +1238,55 @@ function renderApp() {
             `).join("")}
           </nav>
         </div>
-        <div style="display:grid;gap:8px;padding-top:14px;border-top:1px solid rgba(255,255,255,0.08);">
+        <div class="sidebar-actions">
           <a class="btn btn-outline btn-sm" href="${esc(clientSiteUrl())}" target="_blank" rel="noopener noreferrer" style="background:rgba(255,255,255,0.08);color:#fff;border-color:rgba(255,255,255,0.16);">${uiIcon("globe", 15)} Foydalanuvchi sayti</a>
           <button class="btn btn-danger btn-sm" onclick="adminLogout()">${uiIcon("logout", 15)} Chiqish (${esc(state.admin ? state.admin.fullName.split(" ")[0] : "Admin")})</button>
         </div>
       </aside>
+      <button class="sidebar-backdrop" type="button" aria-label="Menyuni yopish" tabindex="-1" onclick="closeAdminMenu()"></button>
       <div class="main-area">
         <header class="topbar">
-          <div>
-            <h2 style="font-size:1.18rem;display:flex;align-items:center;gap:8px;">${activeNav ? uiIcon(activeNav[3], 20, "#0077E6") : ""} ${esc(activeNav ? activeNav[1] : "Admin")}</h2>
+          <button class="menu-toggle" id="adminMenuToggle" type="button" aria-label="Menyuni ochish" aria-controls="adminSidebar" aria-expanded="false" onclick="openAdminMenu()"><span></span><span></span><span></span></button>
+          <div class="topbar-heading">
+            <span class="topbar-caption">UrDU Admin</span>
+            <h2 tabindex="-1" style="font-size:1.18rem;display:flex;align-items:center;gap:8px;">${activeNav ? uiIcon(activeNav[3], 20, "#0077E6") : ""} ${esc(activeNav ? activeNav[1] : "Admin")}</h2>
           </div>
-          <div style="font-size:0.86rem;color:var(--muted);display:flex;align-items:center;gap:6px;">
-            ${uiIcon("user", 15, "#0077E6")} <strong>${esc(state.admin ? state.admin.fullName : "")}</strong> (${esc(state.admin ? state.admin.email : "")})
+          <div class="topbar-user">
+            ${uiIcon("user", 15, "#0077E6")} <strong>${esc(state.admin ? state.admin.fullName : "")}</strong> <span class="topbar-email">(${esc(state.admin ? state.admin.email : "")})</span>
           </div>
         </header>
         <div class="content-wrap">${bodyHtml}</div>
       </div>
     </div>
   `;
+  document.querySelectorAll(".table-wrap table").forEach(table => {
+    const headings = Array.from(table.querySelectorAll("thead th"), th => th.textContent.trim());
+    table.querySelectorAll("tbody tr").forEach(row => {
+      Array.from(row.children).forEach((cell, index) => {
+        if (cell.tagName === "TD" && !cell.hasAttribute("colspan") && headings[index]) cell.dataset.label = headings[index];
+      });
+    });
+  });
 }
+
+function openAdminMenu() {
+  document.body.classList.add("admin-menu-open");
+  document.getElementById("adminMenuToggle").setAttribute("aria-expanded", "true");
+  document.querySelector("#adminSidebar .nav-item.active")?.focus();
+}
+
+function closeAdminMenu(restoreFocus = true) {
+  const wasOpen = document.body.classList.contains("admin-menu-open");
+  document.body.classList.remove("admin-menu-open");
+  const toggle = document.getElementById("adminMenuToggle");
+  if (toggle) toggle.setAttribute("aria-expanded", "false");
+  if (wasOpen && restoreFocus && toggle) toggle.focus();
+}
+
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape" && document.body.classList.contains("admin-menu-open")) closeAdminMenu();
+});
+window.matchMedia("(max-width: 960px)").addEventListener("change", () => closeAdminMenu(false));
 
 document.getElementById("modalClose").onclick = closeModal;
 document.getElementById("modalBackdrop").onclick = (e) => {
