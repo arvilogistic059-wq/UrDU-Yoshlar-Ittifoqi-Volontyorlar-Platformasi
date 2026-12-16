@@ -30,6 +30,93 @@ namespace UrduYoshlarServer
     public class Program
     {
         private static Database _db;
+        private static string _verificationBase;
+        private static string VerificationUrl(string code)
+        {
+            return _verificationBase + "?cert=" + Uri.EscapeDataString(code) + "#verify";
+        }
+        private static string _jwtSecret;
+        private static bool _production;
+
+        private static void OpenRuntime(string rootDir, bool prepare)
+        {
+            string mode = Environment.GetEnvironmentVariable("URDU_ENV") ??
+                (Path.DirectorySeparatorChar == '/' ? "production" : "development");
+            if (mode != "production" && mode != "development")
+                throw new InvalidOperationException("URDU_ENV must be production or development");
+            _production = mode == "production";
+            string runtime = Environment.GetEnvironmentVariable("URDU_RUNTIME_DIR");
+            if (_production)
+            {
+                string key = Environment.GetEnvironmentVariable("JWT_SECRET") ?? "";
+                byte[] bytes;
+                try { bytes = Convert.FromBase64String(key); }
+                catch (FormatException) { bytes = new byte[0]; }
+                if (bytes.Length != 32 || bytes.Distinct().Count() < 16 || Convert.ToBase64String(bytes) != key)
+                    throw new InvalidOperationException("JWT_SECRET must be a fresh random 32-byte Base64 key");
+                _jwtSecret = key;
+                if (String.IsNullOrWhiteSpace(runtime) || !Path.IsPathRooted(runtime) ||
+                    Path.GetFullPath(runtime).TrimEnd(Path.DirectorySeparatorChar).Equals(Path.GetFullPath(rootDir).TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase) ||
+                    Path.GetFullPath(runtime).StartsWith(Path.GetFullPath(rootDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+                    !Directory.Exists(Path.Combine(runtime, "uploads")) || !Directory.Exists(Path.Combine(runtime, "data")))
+                    throw new InvalidOperationException("URDU_RUNTIME_DIR must contain data and uploads outside the project");
+            }
+            else
+            {
+                if (prepare || !String.IsNullOrEmpty(runtime) || !String.IsNullOrEmpty(Environment.GetEnvironmentVariable("JWT_SECRET")))
+                    throw new InvalidOperationException("Production configuration requires URDU_ENV=production");
+                runtime = Path.Combine(rootDir, "server");
+                byte[] key = new byte[32];
+                using (var rng = System.Security.Cryptography.RandomNumberGenerator.Create()) rng.GetBytes(key);
+                _jwtSecret = Convert.ToBase64String(key);
+            }
+            _uploadsDir = Path.Combine(runtime, "uploads");
+            Directory.CreateDirectory(_uploadsDir);
+            _db = new Database(Path.Combine(runtime, "data"), _production);
+            if (!_production) return;
+            if (_jwtSecret == JsonHelper.Str(_db.Settings, "jwtSecret"))
+                throw new InvalidOperationException("Rotate the legacy JWT_SECRET");
+            if (prepare) PrepareProduction();
+            else if (_db.Settings.ContainsKey("jwtSecret") || _db.Users.Any(UsesDemoPassword))
+                throw new InvalidOperationException("Run --prepare-production on a backup copy first");
+        }
+
+        private static bool UsesDemoPassword(Dictionary<string, object> user)
+        {
+            string hash = JsonHelper.Str(user, "passwordHash");
+            return SecurityHelper.VerifyPassword(SeedData.DemoAdminPassword, hash) ||
+                SecurityHelper.VerifyPassword(SeedData.DemoStudentPassword, hash);
+        }
+
+        private static void PrepareProduction()
+        {
+            _db.EnterWrite();
+            try
+            {
+                _db.Settings.Remove("jwtSecret");
+                if (_db.Settings.Count == 0) throw new InvalidDataException("Empty settings after migration");
+                foreach (var user in _db.Users.Where(UsesDemoPassword))
+                {
+                    if (JsonHelper.Str(user, "id") == "usr_admin_1" && IsAdmin(user))
+                    {
+                        string password = Environment.GetEnvironmentVariable("URDU_ADMIN_PASSWORD") ?? "";
+                        if (password.Trim().Length < 16 || password == _jwtSecret)
+                            throw new InvalidOperationException("Set an independent URDU_ADMIN_PASSWORD (16+ characters)");
+                        user["passwordHash"] = SecurityHelper.HashPassword(password);
+                    }
+                    else
+                    {
+                        user["passwordHash"] = "";
+                        user["status"] = "blocked";
+                    }
+                }
+                if (!_db.Users.Any(u => IsAdmin(u) && JsonHelper.Str(u, "status") == "active" &&
+                    !String.IsNullOrEmpty(JsonHelper.Str(u, "passwordHash"))))
+                    throw new InvalidDataException("No active administrator");
+                _db.CommitPending();
+            }
+            finally { _db.ExitWrite(); }
+        }
         private static string _baseDir;
         private static string _clientDir;
         private static string _adminDir;
@@ -40,8 +127,15 @@ namespace UrduYoshlarServer
 
         public static int DetectFaces(byte[] imgBytes, out string errMsg)
         {
+#if NET8_0_OR_GREATER
+            return PortableFaceDetector.Detect(imgBytes, out errMsg);
+#else
             errMsg = "";
-            if (!UseFaceQueue) return 1;
+            if (!UseFaceQueue)
+            {
+                errMsg = "Yuzni tekshirish xizmati mavjud emas.";
+                return -1;
+            }
             var job = new FaceJob { Bytes = imgBytes };
             FaceQueue.Add(job);
             if (!job.Done.Wait(15000))
@@ -51,6 +145,7 @@ namespace UrduYoshlarServer
             }
             errMsg = job.Error;
             return job.Count;
+#endif
         }
 
         private static byte[] DecodeImageBase64(string b64, out string ext, out string err)
@@ -84,6 +179,21 @@ namespace UrduYoshlarServer
                 err = "Rasm hajmi 5 MB dan oshmasligi va bo'sh bo'lmasligi kerak.";
                 return null;
             }
+            if (bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff) ext = ".jpg";
+            else if (bytes.Take(8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 })) ext = ".png";
+            else if (Encoding.ASCII.GetString(bytes, 0, 4) == "RIFF" && Encoding.ASCII.GetString(bytes, 8, 4) == "WEBP") ext = ".webp";
+            else { err = "Rasm formati noto'g'ri."; return null; }
+            try
+            {
+#if NET8_0_OR_GREATER
+                using (var image = OpenCvSharp.Cv2.ImDecode(bytes, OpenCvSharp.ImreadModes.Color))
+                    if (image.Empty()) throw new InvalidDataException();
+#else
+                using (var memory = new MemoryStream(bytes))
+                using (var image = System.Drawing.Image.FromStream(memory, true, true)) { }
+#endif
+            }
+            catch { err = "Rasm formati noto'g'ri."; return null; }
             return bytes;
         }
 
@@ -91,13 +201,14 @@ namespace UrduYoshlarServer
         {
             Console.OutputEncoding = Encoding.UTF8;
             _running = true;
-            string serverDir = Path.Combine(rootDir, "server");
+            string configuredBase = Environment.GetEnvironmentVariable("PUBLIC_CLIENT_URL") ?? "";
+            Uri configuredUri;
+            if (configuredBase.Length == 0) configuredBase = "http://localhost:" + clientPort + "/";
+            if (!Uri.TryCreate(configuredBase, UriKind.Absolute, out configuredUri) || (configuredUri.Scheme != "https" && configuredUri.Scheme != "http") || configuredUri.Query.Length != 0 || configuredUri.Fragment.Length != 0) throw new InvalidOperationException("PUBLIC_CLIENT_URL must be an absolute HTTP(S) URL without query or fragment");
+            _verificationBase = configuredUri.AbsoluteUri;
             _clientDir = Path.Combine(rootDir, "client");
             _adminDir = Path.Combine(rootDir, "admin");
-            _uploadsDir = Path.Combine(serverDir, "uploads");
-            Directory.CreateDirectory(_uploadsDir);
-
-            _db = new Database(Path.Combine(serverDir, "data"));
+            OpenRuntime(rootDir, false);
 
             var listeners = new List<Thread>();
             StartPortListeners(clientPort, "client", listeners);
@@ -109,8 +220,6 @@ namespace UrduYoshlarServer
             Console.WriteLine("  [Foydalanuvchi portali] -> http://localhost:" + clientPort);
             Console.WriteLine("  [Admin boshqaruv paneli] -> http://localhost:" + adminPort);
             Console.WriteLine("------------------------------------------------------------");
-            Console.WriteLine("  Demo Admin  : admin@urdu.uz   / Admin2026!");
-            Console.WriteLine("  Demo Talaba : talaba@urdu.uz  / Talaba2026!");
             Console.WriteLine("  To'xtatish uchun Ctrl+C bosing.");
             Console.WriteLine("============================================================");
 
@@ -144,11 +253,20 @@ namespace UrduYoshlarServer
                 rootDir = Directory.GetCurrentDirectory();
             }
 
+            if (args.Length == 1 && args[0] == "--prepare-production")
+            {
+                OpenRuntime(rootDir, true);
+                _db.Dispose();
+                return;
+            }
             int clientPort = 8080;
             int adminPort = 8081;
             if (args.Length >= 1) int.TryParse(args[0], out clientPort);
             if (args.Length >= 2) int.TryParse(args[1], out adminPort);
 
+#if NET8_0_OR_GREATER
+            PortableFaceDetector.Initialize(Path.Combine(rootDir, "server", "haarcascade_frontalface_default.xml"));
+#endif
             Start(rootDir, clientPort, adminPort, true);
         }
 
@@ -168,6 +286,8 @@ namespace UrduYoshlarServer
             }
         }
 
+        private static readonly SemaphoreSlim RequestSlots = new SemaphoreSlim(64, 64);
+
         static void StartSingleListener(IPAddress addr, int port, string appMode, List<Thread> threads)
         {
             var listener = new TcpListener(addr, port);
@@ -179,7 +299,9 @@ namespace UrduYoshlarServer
                     try
                     {
                         var client = listener.AcceptTcpClient();
-                        ThreadPool.QueueUserWorkItem(_ => HandleTcpClient(client, appMode));
+                        if (!RequestSlots.Wait(0)) { client.Close(); continue; }
+                        try { ThreadPool.QueueUserWorkItem(_ => { try { HandleTcpClient(client, appMode); } finally { RequestSlots.Release(); } }); }
+                        catch { RequestSlots.Release(); client.Close(); throw; }
                     }
                     catch
                     {
@@ -192,6 +314,35 @@ namespace UrduYoshlarServer
             threads.Add(t);
         }
 
+        [ThreadStatic] private static string _corsOrigin;
+        private static readonly object RateLock = new object();
+        private static readonly Dictionary<string, Queue<DateTime>> Attempts = new Dictionary<string, Queue<DateTime>>();
+
+        private static bool AllowAttempt(string address, string path)
+        {
+            int limit = path == "/api/auth/login" ? 20 : path == "/api/face-check" ? 30 : 20;
+            string key = address + "|" + path;
+            lock (RateLock)
+            {
+                DateTime now = DateTime.UtcNow;
+                foreach (var entry in Attempts.ToList())
+                {
+                    while (entry.Value.Count > 0 && now - entry.Value.Peek() >= TimeSpan.FromMinutes(1)) entry.Value.Dequeue();
+                    if (entry.Value.Count == 0) Attempts.Remove(entry.Key);
+                }
+                Queue<DateTime> queue;
+                if (!Attempts.TryGetValue(key, out queue))
+                {
+                    if (Attempts.Count >= 10000) return false;
+                    Attempts[key] = queue = new Queue<DateTime>();
+                }
+                while (queue.Count > 0 && now - queue.Peek() >= TimeSpan.FromMinutes(1)) queue.Dequeue();
+                if (queue.Count >= limit) return false;
+                queue.Enqueue(now);
+                return true;
+            }
+        }
+
         static void HandleTcpClient(TcpClient client, string appMode)
         {
             using (client)
@@ -200,10 +351,23 @@ namespace UrduYoshlarServer
                 client.SendTimeout = 15000;
                 try
                 {
+                    _corsOrigin = null;
                     var stream = client.GetStream();
                     var req = ReadHttpRequest(stream);
                     if (req == null) return;
 
+                    string origin;
+                    if (req.Headers.TryGetValue("Origin", out origin))
+                    {
+                        var configured = (Environment.GetEnvironmentVariable("CORS_ALLOWED_ORIGINS") ?? "").Split(',');
+                        if (configured.Any(value => String.Equals(value.Trim().TrimEnd('/'), origin, StringComparison.OrdinalIgnoreCase))) _corsOrigin = origin;
+                    }
+                    if (req.Method == "POST" && (req.Path == "/api/auth/login" || req.Path == "/api/messages" || req.Path == "/api/face-check") &&
+                        !AllowAttempt(((IPEndPoint)client.Client.RemoteEndPoint).Address.ToString(), req.Path))
+                    {
+                        SendError(stream, 429, "Juda ko'p so'rov. Keyinroq urinib ko'ring.");
+                        return;
+                    }
                     if (req.Method == "OPTIONS")
                     {
                         SendResponse(stream, 204, "No Content", "text/plain; charset=utf-8", new byte[0]);
@@ -238,17 +402,20 @@ namespace UrduYoshlarServer
             var ms = new MemoryStream();
             byte[] buf = new byte[4096];
             int headerEnd = -1;
+            var deadline = System.Diagnostics.Stopwatch.StartNew();
 
             while (headerEnd == -1)
             {
+                SetRequestDeadline(stream, deadline);
                 int read = stream.Read(buf, 0, buf.Length);
                 if (read <= 0) return null;
                 ms.Write(buf, 0, read);
                 byte[] current = ms.ToArray();
                 headerEnd = FindHeaderEnd(current);
-                if (current.Length > 256 * 1024 && headerEnd == -1) return null;
+                if (current.Length > 16384 && headerEnd == -1) return null;
             }
 
+            if (headerEnd > 16384) return null;
             byte[] allBytes = ms.ToArray();
             string headerText = Encoding.UTF8.GetString(allBytes, 0, headerEnd);
             string[] lines = headerText.Split(new[] { "\r\n" }, StringSplitOptions.None);
@@ -294,6 +461,7 @@ namespace UrduYoshlarServer
                 {
                     string name = lines[i].Substring(0, colon).Trim();
                     string val = lines[i].Substring(colon + 1).Trim();
+                    if (req.Headers.ContainsKey(name)) return null;
                     req.Headers[name] = val;
                 }
             }
@@ -301,9 +469,10 @@ namespace UrduYoshlarServer
             int contentLength = 0;
             if (req.Headers.ContainsKey("Content-Length"))
             {
-                int.TryParse(req.Headers["Content-Length"], out contentLength);
+                if (!int.TryParse(req.Headers["Content-Length"], out contentLength) || contentLength < 0 || contentLength > 8 * 1024 * 1024) return null;
             }
 
+            if (req.Headers.ContainsKey("Transfer-Encoding")) return null;
             int bodyStart = headerEnd + 4;
             int alreadyHave = allBytes.Length - bodyStart;
             if (contentLength > 0)
@@ -313,8 +482,9 @@ namespace UrduYoshlarServer
                 if (copied > 0) Array.Copy(allBytes, bodyStart, bodyBytes, 0, copied);
                 while (copied < contentLength)
                 {
+                    SetRequestDeadline(stream, deadline);
                     int r = stream.Read(bodyBytes, copied, contentLength - copied);
-                    if (r <= 0) break;
+                    if (r <= 0) return null;
                     copied += r;
                 }
                 req.Body = Encoding.UTF8.GetString(bodyBytes, 0, copied);
@@ -325,6 +495,13 @@ namespace UrduYoshlarServer
             }
 
             return req;
+        }
+
+        static void SetRequestDeadline(NetworkStream stream, System.Diagnostics.Stopwatch deadline)
+        {
+            long remaining = 30000 - deadline.ElapsedMilliseconds;
+            if (remaining <= 0) throw new IOException("Request deadline exceeded");
+            stream.ReadTimeout = (int)Math.Min(15000, remaining);
         }
 
         static int FindHeaderEnd(byte[] data)
@@ -339,11 +516,12 @@ namespace UrduYoshlarServer
 
         static void SendResponse(NetworkStream stream, int code, string statusText, string contentType, byte[] body, Dictionary<string, string> extraHeaders = null)
         {
+            if (code >= 200 && code < 300 && _db != null && _db.IsWriteLockHeld) _db.CommitPending();
             var sb = new StringBuilder();
             sb.AppendFormat("HTTP/1.1 {0} {1}\r\n", code, statusText);
             sb.AppendFormat("Content-Type: {0}\r\n", contentType);
             sb.AppendFormat("Content-Length: {0}\r\n", body.Length);
-            sb.Append("Access-Control-Allow-Origin: *\r\n");
+            if (_corsOrigin != null) sb.Append("Access-Control-Allow-Origin: " + _corsOrigin + "\r\nVary: Origin\r\n");
             sb.Append("Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n");
             sb.Append("Access-Control-Allow-Headers: Content-Type, Authorization\r\n");
             sb.Append("Cache-Control: no-cache\r\n");
@@ -368,9 +546,30 @@ namespace UrduYoshlarServer
             SendResponse(stream, code, code >= 400 ? "Error" : "OK", "application/json; charset=utf-8", Encoding.UTF8.GetBytes(json));
         }
 
+        private static string CsvCell(object value)
+        {
+            string text = Convert.ToString(value) ?? "";
+            string trimmed = text.TrimStart(' ', '\t', '\r', '\n');
+            if (text.Length > 0 && (text[0] == '\t' || text[0] == '\r' || text[0] == '\n' ||
+                (trimmed.Length > 0 && "=+-@".IndexOf(trimmed[0]) >= 0))) text = "'" + text;
+            return "\"" + text.Replace("\"", "\"\"") + "\"";
+        }
+
         static void SendError(NetworkStream stream, int code, string message)
         {
             SendJson(stream, code, new Dictionary<string, object> { { "error", message } });
+        }
+
+        private static bool HasLinkedComponent(string root, string target)
+        {
+            string current = root;
+            if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) return true;
+            foreach (string part in target.Substring(root.TrimEnd(Path.DirectorySeparatorChar).Length).TrimStart(Path.DirectorySeparatorChar).Split(Path.DirectorySeparatorChar))
+            {
+                current = Path.Combine(current, part);
+                if ((File.Exists(current) || Directory.Exists(current)) && (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) return true;
+            }
+            return false;
         }
 
         static void ServeStaticFile(NetworkStream stream, string rootDir, string relPath, bool spaFallback)
@@ -378,7 +577,9 @@ namespace UrduYoshlarServer
             string cleanRel = relPath.Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
             string fullPath = Path.GetFullPath(Path.Combine(rootDir, cleanRel));
             string fullRoot = Path.GetFullPath(rootDir);
-            if (!fullPath.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase))
+            var comparison = Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            string rootPrefix = fullRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            if (!fullPath.StartsWith(rootPrefix, comparison) || HasLinkedComponent(fullRoot, fullPath))
             {
                 SendError(stream, 403, "Forbidden");
                 return;
@@ -388,6 +589,7 @@ namespace UrduYoshlarServer
                 if (spaFallback && !cleanRel.Contains("."))
                 {
                     fullPath = Path.Combine(fullRoot, "index.html");
+                    if (HasLinkedComponent(fullRoot, fullPath)) { SendError(stream, 403, "Forbidden"); return; }
                 }
                 if (!File.Exists(fullPath))
                 {
@@ -416,6 +618,16 @@ namespace UrduYoshlarServer
             SendResponse(stream, 200, "OK", mime, content);
         }
 
+        static Dictionary<string, object> PublicFields(Dictionary<string, object> record, params string[] names)
+        {
+            return names.Where(record.ContainsKey).ToDictionary(name => name, name => record[name]);
+        }
+
+        static Dictionary<string, object> PublicVolunteer(Dictionary<string, object> user)
+        {
+            return PublicFields(user, "fullName", "faculty", "course", "avatarUrl", "hours", "coins");
+        }
+
         static Dictionary<string, object> SanitizeUser(Dictionary<string, object> u)
         {
             if (u == null) return null;
@@ -434,7 +646,7 @@ namespace UrduYoshlarServer
             _db.EnterRead();
             try
             {
-                string secret = JsonHelper.Str(_db.Settings, "jwtSecret");
+                string secret = _jwtSecret;
                 var payload = SecurityHelper.VerifyToken(token, secret);
                 if (payload == null) return null;
                 string uid = JsonHelper.Str(payload, "sub");
@@ -482,6 +694,11 @@ namespace UrduYoshlarServer
 
             try
             {
+                if (_db.RequiresRecovery)
+                {
+                    SendError(stream, 503, "Database requires recovery");
+                    return;
+                }
                 // Health
                 if (path == "/api/health" && method == "GET")
                 {
@@ -494,14 +711,25 @@ namespace UrduYoshlarServer
                     return;
                 }
 
+                if (path == "/api/public/config" && method == "GET")
+                {
+                    string configuredUrl = Environment.GetEnvironmentVariable("PUBLIC_CLIENT_URL") ?? "";
+                    Uri clientUri;
+                    if (!Uri.TryCreate(configuredUrl, UriKind.Absolute, out clientUri) ||
+                        (clientUri.Scheme != Uri.UriSchemeHttp && clientUri.Scheme != Uri.UriSchemeHttps))
+                        configuredUrl = "";
+                    SendJson(stream, 200, new Dictionary<string, object> { { "clientUrl", configuredUrl } });
+                    return;
+                }
+
                 // Public Bootstrap
                 if (path == "/api/public/bootstrap" && method == "GET")
                 {
                     _db.EnterRead();
                     try
                     {
-                        var publicSettings = new Dictionary<string, object>(_db.Settings);
-                        publicSettings.Remove("jwtSecret");
+                        var publicSettings = PublicFields(_db.Settings, "siteTitle", "universityName", "heroTitle",
+                            "heroSubtitle", "contactPhone", "contactEmail", "telegramUrl", "address", "faculties");
 
                         var students = _db.Users
                             .Where(u => JsonHelper.Str(u, "role") == "student" && JsonHelper.Str(u, "status") == "active")
@@ -520,11 +748,9 @@ namespace UrduYoshlarServer
                             { "facultiesCount", JsonHelper.StrList(_db.Settings, "faculties").Count }
                         };
 
-                        var topVolunteers = students.Take(6).Select(u =>
+                        var topVolunteers = students.Take(3).Select(u =>
                         {
-                            var s = SanitizeUser(u);
-                            s["rank"] = ComputeRank(JsonHelper.Int(u, "hours"));
-                            return s;
+                            return PublicVolunteer(u);
                         }).ToList();
 
                         var publishedNews = _db.News.Where(n => JsonHelper.Bool(n, "published", true)).ToList();
@@ -588,7 +814,8 @@ namespace UrduYoshlarServer
                             .ThenByDescending(u => JsonHelper.Int(u, "coins"))
                             .Select((u, idx) =>
                             {
-                                var s = SanitizeUser(u);
+                                var s = PublicVolunteer(u);
+                                s["eventsCount"] = JsonHelper.Int(u, "eventsCount");
                                 s["position"] = idx + 1;
                                 s["rank"] = ComputeRank(JsonHelper.Int(u, "hours"));
                                 return s;
@@ -640,6 +867,20 @@ namespace UrduYoshlarServer
                     return;
                 }
 
+                if (path == "/api/certificates/qr" && method == "GET")
+                {
+                    string qrCode = req.Query.ContainsKey("code") ? req.Query["code"].Trim().ToUpperInvariant() : "";
+                    _db.EnterRead();
+                    try
+                    {
+                        if (!_db.Certificates.Any(c => JsonHelper.Str(c, "code").ToUpperInvariant() == qrCode && JsonHelper.Str(c, "status") == "valid"))
+                        { SendError(stream, 404, "Sertifikat topilmadi."); return; }
+                    }
+                    finally { _db.ExitRead(); }
+                    SendResponse(stream, 200, "OK", "image/svg+xml; charset=utf-8", Encoding.UTF8.GetBytes(VerificationQr.Svg(VerificationUrl(qrCode))));
+                    return;
+                }
+
                 // Public Certificate Render (300 DPI A4 Landscape PNG for Lossless Download & Print)
                 if (path == "/api/certificates/render" && method == "GET")
                 {
@@ -664,6 +905,7 @@ namespace UrduYoshlarServer
                     }
                     finally { _db.ExitRead(); }
 
+                    certCopy["verificationUrl"] = VerificationUrl(code);
                     byte[] pngBytes = CertificateRenderer.RenderA4LandscapePng(certCopy, Path.Combine(_clientDir, "assets"));
                     var extra = new Dictionary<string, string>();
                     if (isDownload)
@@ -692,6 +934,7 @@ namespace UrduYoshlarServer
                             SendError(stream, 404, "Bunday kodli sertifikat topilmadi.");
                             return;
                         }
+                        if (JsonHelper.Str(cert, "status") != "valid") { SendError(stream, 410, "Sertifikat bekor qilingan."); return; }
                         SendJson(stream, 200, cert);
                     }
                     finally { _db.ExitRead(); }
@@ -743,6 +986,11 @@ namespace UrduYoshlarServer
                     string telegram = JsonHelper.Str(body, "telegram").Trim();
                     string avatarData = JsonHelper.Str(body, "avatarData");
 
+                    if (_production && (password == SeedData.DemoAdminPassword || password == SeedData.DemoStudentPassword))
+                    {
+                        SendError(stream, 400, "Boshqa parol tanlang.");
+                        return;
+                    }
                     int phoneDigits = phone.Count(char.IsDigit);
                     if (string.IsNullOrEmpty(fullName) || string.IsNullOrEmpty(email) || !email.Contains("@") ||
                         string.IsNullOrEmpty(faculty) || string.IsNullOrEmpty(course) ||
@@ -809,10 +1057,9 @@ namespace UrduYoshlarServer
                             { "createdAt", DateTime.UtcNow.ToString("o") }
                         };
                         _db.Users.Add(newUser);
-                        _db.SaveCollection("users");
                         _db.AddLog(fullName, email, "Yangi talaba ro'yxatdan o'tdi", faculty);
 
-                        string secret = JsonHelper.Str(_db.Settings, "jwtSecret");
+                        string secret = _jwtSecret;
                         string token = SecurityHelper.CreateToken(JsonHelper.Str(newUser, "id"), "student", email, secret);
                         var safe = SanitizeUser(newUser);
                         safe["rank"] = ComputeRank(0);
@@ -849,7 +1096,7 @@ namespace UrduYoshlarServer
                             SendError(stream, 403, "Kirish rad etildi: faqat administratorlar uchun.");
                             return;
                         }
-                        string secret = JsonHelper.Str(_db.Settings, "jwtSecret");
+                        string secret = _jwtSecret;
                         string role = JsonHelper.Str(user, "role");
                         string token = SecurityHelper.CreateToken(JsonHelper.Str(user, "id"), role, email, secret);
                         var safe = SanitizeUser(user);
@@ -893,7 +1140,6 @@ namespace UrduYoshlarServer
                             { "repliedAt", "" }
                         };
                         _db.Messages.Insert(0, msg);
-                        _db.SaveCollection("messages");
                         SendJson(stream, 201, msg);
                     }
                     finally { _db.ExitWrite(); }
@@ -936,6 +1182,18 @@ namespace UrduYoshlarServer
                             return;
                         }
 
+                        if (body.ContainsKey("avatarUrl"))
+                        {
+                            string url = JsonHelper.Str(body, "avatarUrl");
+                            string name = url.StartsWith("/uploads/", StringComparison.Ordinal) ? url.Substring(9) : "";
+                            string imagePath = Path.Combine(_uploadsDir, name);
+                            if (name.Length == 0 || name != Path.GetFileName(name) || !File.Exists(imagePath) || HasLinkedComponent(_uploadsDir, imagePath))
+                            { SendError(stream, 400, "Profil rasmi noto'g'ri."); return; }
+                            byte[] imageBytes = File.ReadAllBytes(imagePath);
+                            string imageExt, imageError, faceError;
+                            if (DecodeImageBase64(Convert.ToBase64String(imageBytes), out imageExt, out imageError) == null || DetectFaces(imageBytes, out faceError) < 1)
+                            { SendError(stream, 400, "Profil rasmida yuz aniqlanmadi."); return; }
+                        }
                         u["fullName"] = nextName;
                         u["faculty"] = nextFaculty;
                         u["course"] = nextCourse;
@@ -946,7 +1204,6 @@ namespace UrduYoshlarServer
                         if (body.ContainsKey("avatarUrl") && !string.IsNullOrWhiteSpace(JsonHelper.Str(body, "avatarUrl")))
                             u["avatarUrl"] = JsonHelper.Str(body, "avatarUrl");
 
-                        _db.SaveCollection("users");
                         var safe = SanitizeUser(u);
                         safe["rank"] = ComputeRank(JsonHelper.Int(u, "hours"));
                         SendJson(stream, 200, safe);
@@ -961,7 +1218,7 @@ namespace UrduYoshlarServer
                     var body = JsonHelper.DeserializeDict(req.Body);
                     string b64 = JsonHelper.Str(body, "base64Data");
                     string fileName = JsonHelper.Str(body, "fileName", "image.png");
-                    bool requireFace = JsonHelper.Bool(body, "requireFace", true);
+                    bool requireFace = !IsAdmin(currentUser) || JsonHelper.Bool(body, "requireFace", true);
                     string decExt, decErr;
                     byte[] bytes = DecodeImageBase64(b64, out decExt, out decErr);
                     if (bytes == null)
@@ -981,8 +1238,7 @@ namespace UrduYoshlarServer
                             return;
                         }
                     }
-                    string ext = Path.GetExtension(fileName).ToLowerInvariant();
-                    if (ext != ".jpg" && ext != ".jpeg" && ext != ".png" && ext != ".webp") ext = decExt;
+                    string ext = decExt;
                     string savedName = "up_" + Guid.NewGuid().ToString("N").Substring(0, 12) + ext;
                     File.WriteAllBytes(Path.Combine(_uploadsDir, savedName), bytes);
                     SendJson(stream, 201, new Dictionary<string, object> { { "url", "/uploads/" + savedName } });
@@ -1094,7 +1350,7 @@ namespace UrduYoshlarServer
                         u["coins"] = userCoins - price;
                         item["stock"] = stock - 1;
 
-                        string code = "MKT-2026-" + (_db.Orders.Count + 1).ToString("D4");
+                        string code = "MKT-" + DateTime.UtcNow.Year + "-" + Guid.NewGuid().ToString("N").ToUpperInvariant();
                         var order = new Dictionary<string, object>
                         {
                             { "id", "ord_" + Guid.NewGuid().ToString("N").Substring(0, 10) },
@@ -1114,9 +1370,6 @@ namespace UrduYoshlarServer
                             { "updatedAt", DateTime.UtcNow.ToString("o") }
                         };
                         _db.Orders.Insert(0, order);
-                        _db.SaveCollection("users");
-                        _db.SaveCollection("market");
-                        _db.SaveCollection("orders");
                         _db.AddLog(JsonHelper.Str(u, "fullName"), JsonHelper.Str(u, "email"), "Market buyurtmasi", JsonHelper.Str(item, "title") + " (" + price + " Coin)");
 
                         var safe = SanitizeUser(u);
@@ -1154,9 +1407,6 @@ namespace UrduYoshlarServer
                             if (item != null) item["stock"] = JsonHelper.Int(item, "stock") + 1;
                         }
                         _db.Orders.Remove(ord);
-                        _db.SaveCollection("users");
-                        _db.SaveCollection("market");
-                        _db.SaveCollection("orders");
                         SendJson(stream, 200, new Dictionary<string, object> { { "ok", true } });
                     }
                     finally { _db.ExitWrite(); }
@@ -1211,8 +1461,6 @@ namespace UrduYoshlarServer
                         };
                         _db.Applications.Insert(0, app);
                         RecountEventRegistrations(eventId);
-                        _db.SaveCollection("applications");
-                        _db.SaveCollection("events");
                         SendJson(stream, 201, app);
                     }
                     finally { _db.ExitWrite(); }
@@ -1241,8 +1489,6 @@ namespace UrduYoshlarServer
                         string eid = JsonHelper.Str(app, "eventId");
                         _db.Applications.Remove(app);
                         RecountEventRegistrations(eid);
-                        _db.SaveCollection("applications");
-                        _db.SaveCollection("events");
                         SendJson(stream, 200, new Dictionary<string, object> { { "ok", true } });
                     }
                     finally { _db.ExitWrite(); }
@@ -1269,9 +1515,26 @@ namespace UrduYoshlarServer
             }
         }
 
+        private static bool ValidEventFields(Dictionary<string, object> body)
+        {
+            foreach (string field in new[] { "hours", "coins", "capacity" })
+            {
+                if (!body.ContainsKey(field)) continue;
+                object value = body[field];
+                int parsed;
+                if (value == null || value is bool || !int.TryParse(Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out parsed) || parsed < 0) return false;
+            }
+            if (body.ContainsKey("status"))
+            {
+                string status = JsonHelper.Str(body, "status");
+                if (status != "open" && status != "closed" && status != "completed") return false;
+            }
+            return true;
+        }
+
         static void CompleteApplicationAndReward(Dictionary<string, object> app, Dictionary<string, object> evt, string adminName)
         {
-            if (JsonHelper.Int(app, "hoursAwarded") > 0) return; // Already rewarded
+            if (JsonHelper.Bool(app, "rewarded", false) || JsonHelper.Str(app, "status") == "completed" || JsonHelper.Int(app, "hoursAwarded") > 0 || JsonHelper.Int(app, "coinsAwarded") > 0) return;
 
             int hours = evt != null ? JsonHelper.Int(evt, "hours", 4) : 4;
             int coins = evt != null ? JsonHelper.Int(evt, "coins", 30) : 30;
@@ -1299,6 +1562,7 @@ namespace UrduYoshlarServer
                 });
             }
             app["status"] = "completed";
+            app["rewarded"] = true;
             app["hoursAwarded"] = hours;
             app["coinsAwarded"] = coins;
             app["updatedAt"] = DateTime.UtcNow.ToString("o");
@@ -1371,6 +1635,7 @@ namespace UrduYoshlarServer
             {
                 var body = JsonHelper.DeserializeDict(req.Body);
                 string title = JsonHelper.Str(body, "title").Trim();
+                if (!ValidEventFields(body)) { SendError(stream, 400, "Tadbir maydonlari noto‘g‘ri."); return; }
                 if (string.IsNullOrEmpty(title)) { SendError(stream, 400, "Tadbir nomi majburiy."); return; }
 
                 _db.EnterWrite();
@@ -1397,7 +1662,6 @@ namespace UrduYoshlarServer
                         { "createdAt", DateTime.UtcNow.ToString("o") }
                     };
                     _db.Events.Insert(0, evt);
-                    _db.SaveCollection("events");
                     _db.AddLog(adminName, adminEmail, "Yangi tadbir yaratildi", title);
                     SendJson(stream, 201, evt);
                 }
@@ -1421,7 +1685,6 @@ namespace UrduYoshlarServer
                         CompleteApplicationAndReward(app, evt, adminName);
                         rewarded++;
                     }
-                    _db.SaveAll();
                     _db.AddLog(adminName, adminEmail, "Tadbir yakunlandi", JsonHelper.Str(evt, "title") + " (" + rewarded + " ta talaba taqdirlandi)");
                     SendJson(stream, 200, new Dictionary<string, object> { { "ok", true }, { "rewardedCount", rewarded } });
                 }
@@ -1433,6 +1696,7 @@ namespace UrduYoshlarServer
             {
                 string eid = path.Substring("/api/admin/events/".Length).Trim('/');
                 var body = JsonHelper.DeserializeDict(req.Body);
+                if (!ValidEventFields(body)) { SendError(stream, 400, "Tadbir maydonlari noto‘g‘ri."); return; }
                 _db.EnterWrite();
                 try
                 {
@@ -1443,7 +1707,6 @@ namespace UrduYoshlarServer
                     string[] intFields = { "capacity", "hours", "coins" };
                     foreach (var f in intFields) if (body.ContainsKey(f)) evt[f] = JsonHelper.Int(body, f);
                     if (body.ContainsKey("benefits")) evt["benefits"] = JsonHelper.StrList(body, "benefits");
-                    _db.SaveCollection("events");
                     _db.AddLog(adminName, adminEmail, "Tadbir tahrirlandi", JsonHelper.Str(evt, "title"));
                     SendJson(stream, 200, evt);
                 }
@@ -1462,8 +1725,6 @@ namespace UrduYoshlarServer
                     string title = JsonHelper.Str(evt, "title");
                     _db.Events.Remove(evt);
                     _db.Applications.RemoveAll(a => JsonHelper.Str(a, "eventId") == eid);
-                    _db.SaveCollection("events");
-                    _db.SaveCollection("applications");
                     _db.AddLog(adminName, adminEmail, "Tadbir o'chirildi", title);
                     SendJson(stream, 200, new Dictionary<string, object> { { "ok", true } });
                 }
@@ -1507,13 +1768,14 @@ namespace UrduYoshlarServer
                     var evt = _db.Events.FirstOrDefault(e => JsonHelper.Str(e, "id") == JsonHelper.Str(app, "eventId"));
                     var student = _db.Users.FirstOrDefault(u => JsonHelper.Str(u, "id") == JsonHelper.Str(app, "userId"));
 
+                    if ((JsonHelper.Bool(app, "rewarded", false) || JsonHelper.Str(app, "status") == "completed" || JsonHelper.Int(app, "hoursAwarded") > 0 || JsonHelper.Int(app, "coinsAwarded") > 0) && newStatus != "completed")
+                    { SendError(stream, 400, "Yakunlangan ariza holatini o'zgartirib bo'lmaydi."); return; }
                     if (!string.IsNullOrEmpty(comment) || body.ContainsKey("adminComment"))
                         app["adminComment"] = comment;
 
                     if (newStatus == "completed")
                     {
                         CompleteApplicationAndReward(app, evt, adminName);
-                        _db.SaveAll();
                         _db.AddLog(adminName, adminEmail, "Ariza yakunlandi va sertifikat berildi",
                             (student != null ? JsonHelper.Str(student, "fullName") : "") + " — " + (evt != null ? JsonHelper.Str(evt, "title") : ""));
                     }
@@ -1522,8 +1784,6 @@ namespace UrduYoshlarServer
                         app["status"] = newStatus;
                         app["updatedAt"] = DateTime.UtcNow.ToString("o");
                         RecountEventRegistrations(JsonHelper.Str(app, "eventId"));
-                        _db.SaveCollection("applications");
-                        _db.SaveCollection("events");
                         _db.AddLog(adminName, adminEmail, "Ariza holati o'zgartirildi: " + newStatus,
                             (student != null ? JsonHelper.Str(student, "fullName") : aid));
                     }
@@ -1560,18 +1820,8 @@ namespace UrduYoshlarServer
                     sb.AppendLine("ID,F.I.Sh.,Email,TalabaID,Fakultet,Kurs,Telefon,Soatlar,Coinlar,Tadbirlar,Holat");
                     foreach (var u in _db.Users.Where(x => JsonHelper.Str(x, "role") == "student"))
                     {
-                        sb.AppendFormat("\"{0}\",\"{1}\",\"{2}\",\"{3}\",\"{4}\",\"{5}\",\"{6}\",{7},{8},{9},\"{10}\"\n",
-                            JsonHelper.Str(u, "id"),
-                            JsonHelper.Str(u, "fullName").Replace("\"", "\"\""),
-                            JsonHelper.Str(u, "email"),
-                            JsonHelper.Str(u, "studentId"),
-                            JsonHelper.Str(u, "faculty").Replace("\"", "\"\""),
-                            JsonHelper.Str(u, "course"),
-                            JsonHelper.Str(u, "phone"),
-                            JsonHelper.Int(u, "hours"),
-                            JsonHelper.Int(u, "coins"),
-                            JsonHelper.Int(u, "eventsCount"),
-                            JsonHelper.Str(u, "status"));
+                        string[] fields = { "id", "fullName", "email", "studentId", "faculty", "course", "phone", "hours", "coins", "eventsCount", "status" };
+                        sb.AppendLine(string.Join(",", fields.Select(field => CsvCell(u.ContainsKey(field) ? u[field] : ""))));
                     }
                     byte[] csvBytes = Encoding.UTF8.GetPreamble().Concat(Encoding.UTF8.GetBytes(sb.ToString())).ToArray();
                     var extra = new Dictionary<string, string> { { "Content-Disposition", "attachment; filename=\"urdu-volontyorlar.csv\"" } };
@@ -1597,7 +1847,6 @@ namespace UrduYoshlarServer
                     if (u == null) { SendError(stream, 404, "Foydalanuvchi topilmadi."); return; }
                     u["hours"] = Math.Max(0, JsonHelper.Int(u, "hours") + addHours);
                     u["coins"] = Math.Max(0, JsonHelper.Int(u, "coins") + addCoins);
-                    _db.SaveCollection("users");
                     _db.AddLog(adminName, adminEmail, "Volontyor rag'batlantirildi",
                         JsonHelper.Str(u, "fullName") + ": " + addHours + " soat, " + addCoins + " coin (" + reason + ")");
                     var s = SanitizeUser(u);
@@ -1617,6 +1866,13 @@ namespace UrduYoshlarServer
                 {
                     var u = _db.Users.FirstOrDefault(x => JsonHelper.Str(x, "id") == uid);
                     if (u == null) { SendError(stream, 404, "Foydalanuvchi topilmadi."); return; }
+                    if (body.ContainsKey("role"))
+                    {
+                        string nextRole = JsonHelper.Str(body, "role");
+                        if (JsonHelper.Str(admin, "role") != "superadmin") { SendError(stream, 403, "Rolni faqat bosh administrator o'zgartiradi."); return; }
+                        if (nextRole != "student" && nextRole != "admin" && nextRole != "superadmin") { SendError(stream, 400, "Noto'g'ri rol."); return; }
+                        if (uid == JsonHelper.Str(admin, "id") && nextRole != "superadmin") { SendError(stream, 400, "O'z rolingizni o'zgartira olmaysiz."); return; }
+                    }
                     if (body.ContainsKey("status"))
                     {
                         string nextStatus = JsonHelper.Str(body, "status");
@@ -1631,7 +1887,6 @@ namespace UrduYoshlarServer
                     if (body.ContainsKey("faculty")) u["faculty"] = JsonHelper.Str(body, "faculty");
                     if (body.ContainsKey("course")) u["course"] = JsonHelper.Str(body, "course");
                     if (body.ContainsKey("fullName")) u["fullName"] = JsonHelper.Str(body, "fullName");
-                    _db.SaveCollection("users");
                     _db.AddLog(adminName, adminEmail, "Foydalanuvchi ma'lumoti yangilandi", JsonHelper.Str(u, "fullName"));
                     SendJson(stream, 200, SanitizeUser(u));
                 }
@@ -1669,7 +1924,6 @@ namespace UrduYoshlarServer
                         { "createdAt", DateTime.UtcNow.ToString("o") }
                     };
                     _db.News.Insert(0, item);
-                    _db.SaveCollection("news");
                     _db.AddLog(adminName, adminEmail, "Yangilik qo'shildi", title);
                     SendJson(stream, 201, item);
                 }
@@ -1692,7 +1946,6 @@ namespace UrduYoshlarServer
                     if (body.ContainsKey("body")) item["body"] = JsonHelper.Str(body, "body");
                     if (body.ContainsKey("images")) item["images"] = JsonHelper.StrList(body, "images");
                     if (body.ContainsKey("published")) item["published"] = JsonHelper.Bool(body, "published", true);
-                    _db.SaveCollection("news");
                     SendJson(stream, 200, item);
                 }
                 finally { _db.ExitWrite(); }
@@ -1706,7 +1959,6 @@ namespace UrduYoshlarServer
                 try
                 {
                     _db.News.RemoveAll(n => JsonHelper.Str(n, "id") == nid);
-                    _db.SaveCollection("news");
                     SendJson(stream, 200, new Dictionary<string, object> { { "ok", true } });
                 }
                 finally { _db.ExitWrite(); }
@@ -1737,7 +1989,6 @@ namespace UrduYoshlarServer
                         { "content", JsonHelper.Str(body, "content") }
                     };
                     _db.Resources.Insert(0, item);
-                    _db.SaveCollection("resources");
                     SendJson(stream, 201, item);
                 }
                 finally { _db.ExitWrite(); }
@@ -1751,7 +2002,6 @@ namespace UrduYoshlarServer
                 try
                 {
                     _db.Resources.RemoveAll(r => JsonHelper.Str(r, "id") == rid);
-                    _db.SaveCollection("resources");
                     SendJson(stream, 200, new Dictionary<string, object> { { "ok", true } });
                 }
                 finally { _db.ExitWrite(); }
@@ -1783,7 +2033,6 @@ namespace UrduYoshlarServer
                     m["reply"] = reply;
                     m["status"] = "replied";
                     m["repliedAt"] = DateTime.UtcNow.ToString("o");
-                    _db.SaveCollection("messages");
                     _db.AddLog(adminName, adminEmail, "Murojaatga javob berildi", JsonHelper.Str(m, "subject"));
                     SendJson(stream, 200, m);
                 }
@@ -1798,7 +2047,6 @@ namespace UrduYoshlarServer
                 try
                 {
                     _db.Messages.RemoveAll(m => JsonHelper.Str(m, "id") == mid);
-                    _db.SaveCollection("messages");
                     SendJson(stream, 200, new Dictionary<string, object> { { "ok", true } });
                 }
                 finally { _db.ExitWrite(); }
@@ -1840,7 +2088,6 @@ namespace UrduYoshlarServer
                         { "status", "valid" }
                     };
                     _db.Certificates.Insert(0, cert);
-                    _db.SaveCollection("certificates");
                     _db.AddLog(adminName, adminEmail, "Yangi sertifikat berildi", code + " — " + JsonHelper.Str(student, "fullName"));
                     SendJson(stream, 201, cert);
                 }
@@ -1858,7 +2105,6 @@ namespace UrduYoshlarServer
                     var cert = _db.Certificates.FirstOrDefault(c => JsonHelper.Str(c, "id") == cid);
                     if (cert == null) { SendError(stream, 404, "Sertifikat topilmadi."); return; }
                     if (body.ContainsKey("status")) cert["status"] = JsonHelper.Str(body, "status");
-                    _db.SaveCollection("certificates");
                     SendJson(stream, 200, cert);
                 }
                 finally { _db.ExitWrite(); }
@@ -1897,7 +2143,6 @@ namespace UrduYoshlarServer
                         { "createdAt", DateTime.UtcNow.ToString("o") }
                     };
                     _db.MarketItems.Insert(0, item);
-                    _db.SaveCollection("market");
                     _db.AddLog(adminName, adminEmail, "Market mahsuloti qo'shildi", title + " (" + item["price"] + " Coin)");
                     SendJson(stream, 201, item);
                 }
@@ -1922,7 +2167,6 @@ namespace UrduYoshlarServer
                     if (body.ContainsKey("imageUrl")) item["imageUrl"] = JsonHelper.Str(body, "imageUrl");
                     if (body.ContainsKey("description")) item["description"] = JsonHelper.Str(body, "description");
                     if (body.ContainsKey("active")) item["active"] = JsonHelper.Bool(body, "active", true);
-                    _db.SaveCollection("market");
                     _db.AddLog(adminName, adminEmail, "Market mahsuloti tahrirlandi", JsonHelper.Str(item, "title"));
                     SendJson(stream, 200, item);
                 }
@@ -1940,7 +2184,6 @@ namespace UrduYoshlarServer
                     if (item == null) { SendError(stream, 404, "Mahsulot topilmadi."); return; }
                     string title = JsonHelper.Str(item, "title");
                     _db.MarketItems.Remove(item);
-                    _db.SaveCollection("market");
                     _db.AddLog(adminName, adminEmail, "Market mahsuloti o'chirildi", title);
                     SendJson(stream, 200, new Dictionary<string, object> { { "ok", true } });
                 }
@@ -1968,6 +2211,12 @@ namespace UrduYoshlarServer
                 {
                     var ord = _db.Orders.FirstOrDefault(o => JsonHelper.Str(o, "id") == oid);
                     if (ord == null) { SendError(stream, 404, "Buyurtma topilmadi."); return; }
+                    string oldStatus = JsonHelper.Str(ord, "status");
+                    bool refunded = JsonHelper.Bool(ord, "refunded", false);
+                    bool allowed = newStatus == oldStatus ||
+                        (!refunded && oldStatus == "pending" && (newStatus == "approved" || newStatus == "rejected")) ||
+                        (!refunded && oldStatus == "approved" && (newStatus == "delivered" || newStatus == "rejected"));
+                    if (!allowed || (refunded && newStatus != "rejected")) { SendError(stream, 400, "Buyurtma holatini o'zgartirib bo'lmaydi."); return; }
                     if (body.ContainsKey("adminComment")) ord["adminComment"] = comment;
 
                     if (newStatus == "rejected" && !JsonHelper.Bool(ord, "refunded", false))
@@ -1977,15 +2226,12 @@ namespace UrduYoshlarServer
                         var item = _db.MarketItems.FirstOrDefault(m => JsonHelper.Str(m, "id") == JsonHelper.Str(ord, "itemId"));
                         if (item != null) item["stock"] = JsonHelper.Int(item, "stock") + 1;
                         ord["refunded"] = true;
-                        _db.SaveCollection("users");
-                        _db.SaveCollection("market");
                     }
 
                     if (newStatus == "pending" || newStatus == "approved" || newStatus == "delivered" || newStatus == "rejected")
                     {
                         ord["status"] = newStatus;
                         ord["updatedAt"] = DateTime.UtcNow.ToString("o");
-                        _db.SaveCollection("orders");
                         _db.AddLog(adminName, adminEmail, "Market buyurtmasi yangilandi: " + newStatus, JsonHelper.Str(ord, "code") + " — " + JsonHelper.Str(ord, "studentName"));
                     }
                     SendJson(stream, 200, ord);
@@ -2020,7 +2266,6 @@ namespace UrduYoshlarServer
                         if (body.ContainsKey(k)) _db.Settings[k] = JsonHelper.Str(body, k);
                     }
                     if (body.ContainsKey("faculties")) _db.Settings["faculties"] = JsonHelper.StrList(body, "faculties");
-                    _db.SaveCollection("settings");
                     _db.AddLog(adminName, adminEmail, "Tizim sozlamalari yangilandi", "Asosiy ma'lumotlar saqlandi");
                     var safe = new Dictionary<string, object>(_db.Settings);
                     safe.Remove("jwtSecret");

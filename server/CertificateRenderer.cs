@@ -1,3 +1,4 @@
+#if !NET8_0_OR_GREATER
 using System;
 using System.Collections.Generic;
 using System.Drawing;
@@ -212,40 +213,12 @@ namespace UrduYoshlarServer
                             g.DrawRectangle(qrPen, qrX, qrY, qrSize, qrSize);
                         }
 
-                        string seed = code + studentNameRaw;
-                        uint hash = 2166136261u;
-                        for (int i = 0; i < seed.Length; i++)
-                        {
-                            hash ^= seed[i];
-                            hash *= 16777619u;
-                        }
-                        const int grid = 21;
-                        float cell = 12.4f;
-                        float ox = qrX + 14f;
-                        float oy = qrY + 14f;
-                        for (int row = 0; row < grid; row++)
-                        {
-                            for (int col = 0; col < grid; col++)
-                            {
-                                bool isFinder = (row < 7 && col < 7) || (row < 7 && col >= grid - 7) || (row >= grid - 7 && col < 7);
-                                bool on;
-                                if (isFinder)
-                                {
-                                    int lr = row >= grid - 7 ? row - (grid - 7) : row;
-                                    int lc = col >= grid - 7 ? col - (grid - 7) : col;
-                                    on = lr == 0 || lr == 6 || lc == 0 || lc == 6 || (lr >= 2 && lr <= 4 && lc >= 2 && lc <= 4);
-                                }
-                                else
-                                {
-                                    hash = (hash ^ (uint)(row * 31 + col)) * 16777619u;
-                                    on = (hash % 2u) == 0u;
-                                }
-                                if (on)
-                                {
-                                    g.FillRectangle(bNavy, ox + col * cell, oy + row * cell, cell, cell);
-                                }
-                            }
-                        }
+                        var matrix = VerificationQr.Matrix(JsonHelper.Str(cert, "verificationUrl"));
+                        int cell = Math.Max(1, qrSize / matrix.Count);
+                        int offset = (qrSize - cell * matrix.Count) / 2;
+                        for (int row = 0; row < matrix.Count; row++)
+                            for (int col = 0; col < matrix.Count; col++)
+                                if (matrix[row][col]) g.FillRectangle(bNavy, qrX + offset + col * cell, qrY + offset + row * cell, cell, cell);
 
                         // Tasdiqlash kodi + Berilgan sana directly below it
                         int codeX = qrX + qrSize + 52;
@@ -316,3 +289,4 @@ namespace UrduYoshlarServer
         }
     }
 }
+#endif

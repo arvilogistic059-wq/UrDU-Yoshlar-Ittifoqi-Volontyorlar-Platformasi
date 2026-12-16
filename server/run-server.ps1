@@ -1,6 +1,6 @@
 param(
-    [int]$ClientPort = 8080,
-    [int]$AdminPort = 8081
+    [int]$ClientPort = $(if ($env:CLIENT_PORT) { $env:CLIENT_PORT } else { 8080 }),
+    [int]$AdminPort = $(if ($env:ADMIN_PORT) { $env:ADMIN_PORT } else { 8081 })
 )
 
 $ErrorActionPreference = "Stop"
@@ -68,12 +68,16 @@ function Count-Faces([byte[]]$bytes) {
     }
 }
 
+$qrAssembly = Join-Path $env:USERPROFILE ".nuget\packages\qrcoder\1.6.0\lib\net40\QRCoder.dll"
+if (-not (Test-Path $qrAssembly)) { throw "QRCoder 1.6.0 topilmadi. Avval dotnet restore server/UrduYoshlarServer.csproj buyrug'ini bajaring." }
+Add-Type -Path $qrAssembly
 Add-Type -Path @(
+    (Join-Path $serverDir "VerificationQr.cs"),
     (Join-Path $serverDir "ModelsAndDb.cs"),
     (Join-Path $serverDir "SeedData.cs"),
     (Join-Path $serverDir "CertificateRenderer.cs"),
     (Join-Path $serverDir "Program.cs")
-) -ReferencedAssemblies "System.Web.Extensions.dll", "System.Drawing.dll"
+) -ReferencedAssemblies "System.Web.Extensions.dll", "System.Drawing.dll", $qrAssembly
 
 [UrduYoshlarServer.Program]::UseFaceQueue = $true
 [UrduYoshlarServer.Program]::Start($rootDir, $ClientPort, $AdminPort, $false)

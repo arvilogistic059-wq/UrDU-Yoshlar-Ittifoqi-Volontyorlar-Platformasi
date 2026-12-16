@@ -16,8 +16,19 @@ const state = {
   settings: {},
   logs: [],
   appFilter: "all",
-  userSearch: ""
+  userSearch: "",
+  clientUrl: ""
 };
+
+function clientSiteUrl() {
+  if (state.clientUrl) return state.clientUrl;
+  const url = new URL(window.location.href);
+  if (url.port === "8081") url.port = "8080";
+  url.pathname = "/";
+  url.search = "";
+  url.hash = "";
+  return url.href;
+}
 
 function uiIcon(name, size = 16, color = "currentColor") {
   const s = size;
@@ -131,17 +142,9 @@ function renderLogin() {
           </div>
           <button class="btn btn-primary" type="submit" style="width:100%;padding:11px;">Kirish</button>
         </form>
-        <div style="margin-top:14px;text-align:center;">
-          <button class="btn btn-outline btn-sm" onclick="fillDemoAdmin()">Demo Admin bilan to'ldirish</button>
-        </div>
       </div>
     </div>
   `;
-}
-
-function fillDemoAdmin() {
-  document.getElementById("aEmail").value = "admin@urdu.uz";
-  document.getElementById("aPass").value = "Admin2026!";
 }
 
 async function adminLogin(e) {
@@ -1228,7 +1231,7 @@ function renderApp() {
           </nav>
         </div>
         <div style="display:grid;gap:8px;padding-top:14px;border-top:1px solid rgba(255,255,255,0.08);">
-          <a class="btn btn-outline btn-sm" href="http://localhost:8080" target="_blank" style="background:rgba(255,255,255,0.08);color:#fff;border-color:rgba(255,255,255,0.16);">${uiIcon("globe", 15)} Foydalanuvchi sayti</a>
+          <a class="btn btn-outline btn-sm" href="${esc(clientSiteUrl())}" target="_blank" rel="noopener noreferrer" style="background:rgba(255,255,255,0.08);color:#fff;border-color:rgba(255,255,255,0.16);">${uiIcon("globe", 15)} Foydalanuvchi sayti</a>
           <button class="btn btn-danger btn-sm" onclick="adminLogout()">${uiIcon("logout", 15)} Chiqish (${esc(state.admin ? state.admin.fullName.split(" ")[0] : "Admin")})</button>
         </div>
       </aside>
@@ -1253,6 +1256,11 @@ document.getElementById("modalBackdrop").onclick = (e) => {
 };
 
 (async function init() {
+  try {
+    const config = await api("/api/public/config");
+    const url = new URL(config.clientUrl);
+    if (url.protocol === "http:" || url.protocol === "https:") state.clientUrl = url.href;
+  } catch { /* Default to the current origin or local client port. */ }
   if (!state.token) { renderLogin(); return; }
   try {
     state.admin = await api("/api/me");

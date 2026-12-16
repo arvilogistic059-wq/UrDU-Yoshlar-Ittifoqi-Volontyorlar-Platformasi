@@ -1,0 +1,24 @@
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+
+# Runtime data and user uploads.
+/server/data/
+/server/uploads/
+
+# Build outputs and local tooling
+**/bin/
+**/obj/
+.vs/
+.vscode/
+*.user
+*.suo
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+
+# Local task-recovery files
+/.planning/

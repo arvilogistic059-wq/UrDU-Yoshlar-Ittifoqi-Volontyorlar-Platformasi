@@ -6,44 +6,92 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+#if NET8_0_OR_GREATER
+using System.Text.Json;
+#else
 using System.Web.Script.Serialization;
+#endif
 
 namespace UrduYoshlarServer
 {
     public static class JsonHelper
     {
+#if !NET8_0_OR_GREATER
         public static JavaScriptSerializer CreateSerializer()
         {
             var ser = new JavaScriptSerializer();
             ser.MaxJsonLength = 50 * 1024 * 1024;
             return ser;
         }
+#endif
 
         public static string Serialize(object obj)
         {
+#if NET8_0_OR_GREATER
+            return JsonSerializer.Serialize(obj);
+#else
             return CreateSerializer().Serialize(obj);
+#endif
         }
 
         public static Dictionary<string, object> DeserializeDict(string json)
         {
             if (string.IsNullOrWhiteSpace(json)) return new Dictionary<string, object>();
+#if NET8_0_OR_GREATER
+            using (var doc = JsonDocument.Parse(json))
+                return ConvertJson(doc.RootElement) as Dictionary<string, object> ?? new Dictionary<string, object>();
+#else
             var obj = CreateSerializer().DeserializeObject(json) as Dictionary<string, object>;
             return obj ?? new Dictionary<string, object>();
+#endif
         }
 
         public static List<Dictionary<string, object>> DeserializeList(string json)
         {
             var result = new List<Dictionary<string, object>>();
-            if (string.IsNullOrWhiteSpace(json)) return result;
+            if (string.IsNullOrWhiteSpace(json)) throw new InvalidDataException("Empty JSON collection");
+#if NET8_0_OR_GREATER
+            object[] arr;
+            using (var doc = JsonDocument.Parse(json)) arr = ConvertJson(doc.RootElement) as object[];
+#else
             var arr = CreateSerializer().DeserializeObject(json) as object[];
-            if (arr == null) return result;
+#endif
+            if (arr == null) throw new InvalidDataException("Expected JSON array");
             foreach (var item in arr)
             {
                 var d = item as Dictionary<string, object>;
-                if (d != null) result.Add(d);
+                if (d == null) throw new InvalidDataException("Expected JSON object");
+                result.Add(d);
             }
             return result;
         }
+
+#if NET8_0_OR_GREATER
+        private static object ConvertJson(JsonElement value)
+        {
+            switch (value.ValueKind)
+            {
+                case JsonValueKind.Object:
+                    var dict = new Dictionary<string, object>();
+                    foreach (var property in value.EnumerateObject()) dict[property.Name] = ConvertJson(property.Value);
+                    return dict;
+                case JsonValueKind.Array:
+                    return value.EnumerateArray().Select(ConvertJson).ToArray();
+                case JsonValueKind.String: return value.GetString();
+                case JsonValueKind.Number:
+                    int i;
+                    if (value.TryGetInt32(out i)) return i;
+                    long l;
+                    if (value.TryGetInt64(out l)) return l;
+                    decimal d;
+                    if (value.TryGetDecimal(out d)) return d;
+                    return value.GetDouble();
+                case JsonValueKind.True: return true;
+                case JsonValueKind.False: return false;
+                default: return null;
+            }
+        }
+#endif
 
         public static string Str(Dictionary<string, object> d, string key, string fallback = "")
         {
@@ -199,10 +247,17 @@ namespace UrduYoshlarServer
         }
     }
 
-    public class Database
+    public sealed class Database : IDisposable
     {
+        private readonly FileStream _lease;
+        public void Dispose() { _lease.Dispose(); _lock.Dispose(); }
         private readonly string _dataDir;
         private readonly ReaderWriterLockSlim _lock = new ReaderWriterLockSlim();
+        private Dictionary<string, string> _beforeWrite;
+        private bool _committed;
+        private volatile bool _faulted;
+        public bool RequiresRecovery { get { return _faulted; } }
+        private string JournalPath { get { return Path.Combine(_dataDir, ".transaction.json"); } }
 
         public List<Dictionary<string, object>> Users { get; private set; }
         public List<Dictionary<string, object>> Events { get; private set; }
@@ -216,60 +271,160 @@ namespace UrduYoshlarServer
         public List<Dictionary<string, object>> Orders { get; private set; }
         public Dictionary<string, object> Settings { get; private set; }
 
-        public Database(string dataDir)
+        public Database(string dataDir, bool production = false)
         {
             _dataDir = dataDir;
             Directory.CreateDirectory(_dataDir);
-            LoadOrSeed();
+            _lease = new FileStream(Path.Combine(_dataDir, ".lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            try
+            {
+                RecoverTransaction();
+                if (production)
+                    foreach (string name in Collections().Keys)
+                        if (!File.Exists(FilePath(name)))
+                            throw new InvalidDataException("Missing production collection: " + name);
+                LoadOrSeed();
+            }
+            catch { _lease.Dispose(); throw; }
         }
 
-        public void EnterRead() { _lock.EnterReadLock(); }
+        public void EnterRead()
+        {
+            _lock.EnterReadLock();
+            if (_faulted) { _lock.ExitReadLock(); throw new IOException("Database requires recovery"); }
+        }
         public void ExitRead() { _lock.ExitReadLock(); }
-        public void EnterWrite() { _lock.EnterWriteLock(); }
-        public void ExitWrite() { _lock.ExitWriteLock(); }
+        public void EnterWrite()
+        {
+            _lock.EnterWriteLock();
+            if (_faulted) { _lock.ExitWriteLock(); throw new IOException("Ma'lumotlar bazasini tiklash uchun serverni qayta ishga tushiring."); }
+            try { _beforeWrite = SnapshotCollections(); }
+            catch { _lock.ExitWriteLock(); throw; }
+            _committed = false;
+        }
+        public void ExitWrite()
+        {
+            try
+            {
+                if (!_committed && _beforeWrite != null) RestoreCollections(_beforeWrite);
+                _beforeWrite = null;
+            }
+            finally { _lock.ExitWriteLock(); }
+        }
+        public bool IsWriteLockHeld { get { return _lock.IsWriteLockHeld; } }
 
         private string FilePath(string name) { return Path.Combine(_dataDir, name + ".json"); }
 
-        private void WriteJsonAtomic(string name, object data)
+        private void WriteTextAtomic(string target, string json)
         {
-            string target = FilePath(name);
-            string tmp = target + ".tmp";
-            File.WriteAllText(tmp, JsonHelper.Serialize(data), Encoding.UTF8);
-            if (File.Exists(target)) File.Delete(target);
-            File.Move(tmp, target);
-        }
-
-        public void SaveCollection(string name)
-        {
-            switch (name)
+            string tmp = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
             {
-                case "users": WriteJsonAtomic("users", Users); break;
-                case "events": WriteJsonAtomic("events", Events); break;
-                case "applications": WriteJsonAtomic("applications", Applications); break;
-                case "news": WriteJsonAtomic("news", News); break;
-                case "resources": WriteJsonAtomic("resources", Resources); break;
-                case "messages": WriteJsonAtomic("messages", Messages); break;
-                case "certificates": WriteJsonAtomic("certificates", Certificates); break;
-                case "logs": WriteJsonAtomic("logs", Logs); break;
-                case "market": WriteJsonAtomic("market", MarketItems); break;
-                case "orders": WriteJsonAtomic("orders", Orders); break;
-                case "settings": WriteJsonAtomic("settings", Settings); break;
+                using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    byte[] bytes = new UTF8Encoding(false).GetBytes(json);
+                    stream.Write(bytes, 0, bytes.Length);
+                    stream.Flush(true);
+                }
+                if (File.Exists(target)) File.Replace(tmp, target, null);
+                else File.Move(tmp, target);
             }
+            finally { File.Delete(tmp); }
         }
 
-        public void SaveAll()
+#if NET8_0_OR_GREATER
+        [System.Runtime.InteropServices.DllImport("libc", SetLastError = true)]
+        private static extern int open(string path, int flags);
+        [System.Runtime.InteropServices.DllImport("libc", SetLastError = true)]
+        private static extern int fsync(int fd);
+        [System.Runtime.InteropServices.DllImport("libc")]
+        private static extern int close(int fd);
+#endif
+        private void SyncDirectory()
         {
-            SaveCollection("users");
-            SaveCollection("events");
-            SaveCollection("applications");
-            SaveCollection("news");
-            SaveCollection("resources");
-            SaveCollection("messages");
-            SaveCollection("certificates");
-            SaveCollection("logs");
-            SaveCollection("market");
-            SaveCollection("orders");
-            SaveCollection("settings");
+#if NET8_0_OR_GREATER
+            if (!OperatingSystem.IsLinux()) return;
+            int fd = open(_dataDir, 0);
+            if (fd < 0) throw new IOException("Cannot open database directory");
+            try { if (fsync(fd) != 0) throw new IOException("Cannot sync database directory"); }
+            finally { close(fd); }
+#endif
+        }
+
+        private Dictionary<string, object> Collections()
+        {
+            return new Dictionary<string, object> {
+                { "users", Users }, { "events", Events }, { "applications", Applications },
+                { "news", News }, { "resources", Resources }, { "messages", Messages },
+                { "certificates", Certificates }, { "logs", Logs }, { "market", MarketItems },
+                { "orders", Orders }, { "settings", Settings }
+            };
+        }
+
+        private Dictionary<string, string> SnapshotCollections()
+        {
+            return Collections().ToDictionary(x => x.Key, x => JsonHelper.Serialize(x.Value));
+        }
+
+        private void RestoreCollections(Dictionary<string, string> snapshot)
+        {
+            Users = JsonHelper.DeserializeList(snapshot["users"]); Events = JsonHelper.DeserializeList(snapshot["events"]);
+            Applications = JsonHelper.DeserializeList(snapshot["applications"]); News = JsonHelper.DeserializeList(snapshot["news"]);
+            Resources = JsonHelper.DeserializeList(snapshot["resources"]); Messages = JsonHelper.DeserializeList(snapshot["messages"]);
+            Certificates = JsonHelper.DeserializeList(snapshot["certificates"]); Logs = JsonHelper.DeserializeList(snapshot["logs"]);
+            MarketItems = JsonHelper.DeserializeList(snapshot["market"]); Orders = JsonHelper.DeserializeList(snapshot["orders"]);
+            Settings = JsonHelper.DeserializeDict(snapshot["settings"]);
+        }
+
+        private void ApplyJournal(Dictionary<string, object> entries)
+        {
+            var allowed = Collections();
+            foreach (var entry in entries)
+            {
+                if (!allowed.ContainsKey(entry.Key) || !(entry.Value is string)) throw new InvalidDataException("Noto'g'ri tranzaksiya jurnali.");
+                // Validate the payload before writing any target file.
+                if (entry.Key == "settings")
+                {
+                    if (JsonHelper.DeserializeDict((string)entry.Value).Count == 0)
+                        throw new InvalidDataException("Invalid settings");
+                }
+                else JsonHelper.DeserializeList((string)entry.Value);
+            }
+            SyncDirectory();
+            foreach (var entry in entries) WriteTextAtomic(FilePath(entry.Key), (string)entry.Value);
+            SyncDirectory();
+            File.Delete(JournalPath);
+            SyncDirectory();
+        }
+
+        private void RecoverTransaction()
+        {
+            if (!File.Exists(JournalPath)) return;
+            var journal = JsonHelper.DeserializeDict(File.ReadAllText(JournalPath, Encoding.UTF8));
+            if (journal.Count == 0) throw new InvalidDataException("Bo'sh tranzaksiya jurnali; zaxiradan tiklash kerak.");
+            ApplyJournal(journal);
+        }
+
+        // The lock spans a single operation. Persist its complete diff before acknowledging success.
+        public void CommitPending()
+        {
+            if (!_lock.IsWriteLockHeld || _committed) throw new InvalidOperationException("No pending write");
+            var changes = SnapshotCollections().Where(pair => pair.Value != _beforeWrite[pair.Key])
+                .ToDictionary(pair => pair.Key, pair => pair.Value);
+            Persist(changes);
+            _committed = true;
+        }
+
+        private void Persist(Dictionary<string, string> changes)
+        {
+            if (changes.Count == 0) return;
+            try
+            {
+                if (File.Exists(JournalPath)) throw new IOException("Oldingi tranzaksiyani tiklash kerak.");
+                WriteTextAtomic(JournalPath, JsonHelper.Serialize(changes));
+                ApplyJournal(changes.ToDictionary(pair => pair.Key, pair => (object)pair.Value));
+            }
+            catch { _faulted = true; throw; }
         }
 
         public void AddLog(string actorName, string actorEmail, string action, string detail)
@@ -284,7 +439,6 @@ namespace UrduYoshlarServer
                 { "createdAt", DateTime.UtcNow.ToString("o") }
             });
             if (Logs.Count > 200) Logs.RemoveRange(200, Logs.Count - 200);
-            SaveCollection("logs");
         }
 
         private void LoadOrSeed()
@@ -292,6 +446,9 @@ namespace UrduYoshlarServer
             bool needsSeed = !File.Exists(FilePath("users")) || !File.Exists(FilePath("settings"));
             if (needsSeed)
             {
+                // A partial database is never an invitation to overwrite existing data.
+                if (Directory.EnumerateFileSystemEntries(_dataDir).Any(path => Path.GetFileName(path) != ".lock"))
+                    throw new InvalidOperationException("Ma'lumotlar bazasi to'liq emas: users.json yoki settings.json topilmadi. Mavjud fayllar saqlab qolindi; zaxiradan tiklang.");
                 Users = SeedData.CreateUsers();
                 Events = SeedData.CreateEvents();
                 Applications = SeedData.CreateApplications();
@@ -303,10 +460,12 @@ namespace UrduYoshlarServer
                 MarketItems = SeedData.CreateMarketItems();
                 Orders = new List<Dictionary<string, object>>();
                 Settings = SeedData.CreateSettings();
-                SaveAll();
+                Persist(SnapshotCollections());
             }
             else
             {
+                Settings = JsonHelper.DeserializeDict(File.ReadAllText(FilePath("settings"), Encoding.UTF8));
+                if (Settings.Count == 0) throw new InvalidDataException("Invalid settings.json");
                 Users = JsonHelper.DeserializeList(File.ReadAllText(FilePath("users"), Encoding.UTF8));
                 Events = File.Exists(FilePath("events")) ? JsonHelper.DeserializeList(File.ReadAllText(FilePath("events"), Encoding.UTF8)) : new List<Dictionary<string, object>>();
                 Applications = File.Exists(FilePath("applications")) ? JsonHelper.DeserializeList(File.ReadAllText(FilePath("applications"), Encoding.UTF8)) : new List<Dictionary<string, object>>();
@@ -315,6 +474,7 @@ namespace UrduYoshlarServer
                 Messages = File.Exists(FilePath("messages")) ? JsonHelper.DeserializeList(File.ReadAllText(FilePath("messages"), Encoding.UTF8)) : new List<Dictionary<string, object>>();
                 Certificates = File.Exists(FilePath("certificates")) ? JsonHelper.DeserializeList(File.ReadAllText(FilePath("certificates"), Encoding.UTF8)) : new List<Dictionary<string, object>>();
                 Logs = File.Exists(FilePath("logs")) ? JsonHelper.DeserializeList(File.ReadAllText(FilePath("logs"), Encoding.UTF8)) : new List<Dictionary<string, object>>();
+                var additions = new Dictionary<string, string>();
                 if (File.Exists(FilePath("market")))
                 {
                     MarketItems = JsonHelper.DeserializeList(File.ReadAllText(FilePath("market"), Encoding.UTF8));
@@ -322,7 +482,7 @@ namespace UrduYoshlarServer
                 else
                 {
                     MarketItems = SeedData.CreateMarketItems();
-                    SaveCollection("market");
+                    additions["market"] = JsonHelper.Serialize(MarketItems);
                 }
                 if (File.Exists(FilePath("orders")))
                 {
@@ -331,9 +491,9 @@ namespace UrduYoshlarServer
                 else
                 {
                     Orders = new List<Dictionary<string, object>>();
-                    SaveCollection("orders");
+                    additions["orders"] = JsonHelper.Serialize(Orders);
                 }
-                Settings = JsonHelper.DeserializeDict(File.ReadAllText(FilePath("settings"), Encoding.UTF8));
+                Persist(additions);
             }
         }
     }

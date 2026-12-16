@@ -1,0 +1,11 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const source = fs.readFileSync("client/app.js", "utf8");
+const init = source.slice(source.lastIndexOf("(async function init()"));
+const input = { value: "" };
+const state = { route: "", user: null };
+let verified = "";
+const context = { URLSearchParams, state, window: { location: { hash: "#verify", search: "?cert=URDU-2026-0004" } }, document: { getElementById: () => input }, loadBootstrap: async () => {}, restoreUser: async () => {}, renderNavbar() {}, renderRoute() {}, verifyCert: async () => { verified = input.value; } };
+vm.createContext(context);
+vm.runInContext(init, context).then(() => { assert.equal(state.route, "verify"); assert.equal(verified, "URDU-2026-0004"); console.log("QR verification route: passed"); }).catch(error => { console.error(error); process.exitCode = 1; });

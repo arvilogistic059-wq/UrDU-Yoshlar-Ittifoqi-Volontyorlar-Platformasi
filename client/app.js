@@ -133,34 +133,6 @@ function statusBadge(status) {
   return `<span class="badge ${cls}">${esc(label)}</span>`;
 }
 
-function makeQrSvg(seedText) {
-  // Deterministic crisp SVG QR-style matrix for digital verification badge
-  let hash = 2166136261;
-  for (let i = 0; i < seedText.length; i++) {
-    hash ^= seedText.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  const size = 21;
-  let cells = "";
-  const isFinder = (r, c) =>
-    (r < 7 && c < 7) || (r < 7 && c >= size - 7) || (r >= size - 7 && c < 7);
-  for (let r = 0; r < size; r++) {
-    for (let c = 0; c < size; c++) {
-      let on = false;
-      if (isFinder(r, c)) {
-        const lr = r >= size - 7 ? r - (size - 7) : r;
-        const lc = c >= size - 7 ? c - (size - 7) : c;
-        on = lr === 0 || lr === 6 || lc === 0 || lc === 6 || (lr >= 2 && lr <= 4 && lc >= 2 && lc <= 4);
-      } else {
-        hash = Math.imul(hash ^ (r * 31 + c), 16777619);
-        on = (hash >>> 0) % 2 === 0;
-      }
-      if (on) cells += `<rect x="${c * 4}" y="${r * 4}" width="4" height="4" fill="#071324"/>`;
-    }
-  }
-  return `<svg width="84" height="84" viewBox="0 0 ${size * 4} ${size * 4}" style="background:#fff;padding:4px;border:1px solid #cbd5e1;border-radius:8px;">${cells}</svg>`;
-}
-
 async function loadBootstrap() {
   state.bootstrap = await api("/api/public/bootstrap");
   state.events = state.bootstrap.events || [];
@@ -515,7 +487,7 @@ function renderRatingPage() {
                   <td>
                     <div style="display:flex;align-items:center;gap:10px;">
                       <div class="avatar-sm">${u.avatarUrl ? `<img src="${esc(u.avatarUrl)}" alt=""/>` : initials(u.fullName)}</div>
-                      <div><strong>${esc(u.fullName)}</strong><br/><span style="font-size:0.78rem;color:var(--muted);">${esc(u.studentId)}</span></div>
+                      <div><strong>${esc(u.fullName)}</strong></div>
                     </div>
                   </td>
                   <td>${esc(u.faculty)}<br/><span style="font-size:0.78rem;color:var(--muted);">${esc(u.course)}</span></td>
@@ -727,7 +699,7 @@ function renderCertificateDocument(c, showVerifiedBadge = false) {
         </div>
         <div class="cert-footer-row">
           <div class="cert-verify-group">
-            <div>${makeQrSvg(c.code + c.studentName)}</div>
+            <div><img width="92" height="92" alt="Sertifikatni tekshirish QR kodi" src="/api/certificates/qr?code=${encodeURIComponent(c.code)}" /></div>
             <div>
               <div style="font-size:0.74rem;color:var(--muted);margin-bottom:4px;">Tasdiqlaş kodi</div>
               <div class="cert-code">${esc(c.code)}</div>
@@ -1316,11 +1288,6 @@ function showAuthModal(mode = "login") {
   }
 }
 
-function fillDemoStudent() {
-  document.getElementById("loginEmail").value = "talaba@urdu.uz";
-  document.getElementById("loginPass").value = "Talaba2026!";
-}
-
 async function handleLogin(e) {
   e.preventDefault();
   try {
@@ -1678,4 +1645,9 @@ document.addEventListener("click", (e) => {
   if (state.route === "rating") state.rating = await api("/api/rating");
   renderNavbar();
   renderRoute();
+  const certCode = new URLSearchParams(window.location.search).get("cert");
+  if (state.route === "verify" && certCode) {
+    document.getElementById("verifyCodeInput").value = certCode;
+    await verifyCert({ preventDefault() {} });
+  }
 })();

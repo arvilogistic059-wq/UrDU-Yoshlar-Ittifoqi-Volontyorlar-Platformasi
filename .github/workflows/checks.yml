@@ -1,0 +1,38 @@
+name: Basic checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  javascript-syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check JavaScript syntax
+        run: |
+          node --check client/app.js
+          node --check admin/app.js
+          node tests/client_url.test.js
+          node tests/qr_route.test.js
+
+  ubuntu-smoke:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Install certificate fonts
+        run: sudo apt-get update && sudo apt-get install -y fonts-dejavu-core zbar-tools librsvg2-bin
+      - name: Exercise isolated application
+        run: |
+          dotnet run --project tests/data_safety
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/opencv/opencv/4.10.0/samples/data/lena.jpg -o "$RUNNER_TEMP/face.jpg"
+          python3 tests/ubuntu_smoke.py "$RUNNER_TEMP/face.jpg"

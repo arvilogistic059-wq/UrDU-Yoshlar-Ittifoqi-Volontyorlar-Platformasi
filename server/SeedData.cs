@@ -5,16 +5,13 @@ namespace UrduYoshlarServer
 {
     public static class SeedData
     {
+        public const string DemoAdminPassword = "Admin2026!";
+        public const string DemoStudentPassword = "Talaba2026!";
+
         public static Dictionary<string, object> CreateSettings()
         {
-            byte[] keyBytes = new byte[32];
-            using (var rng = new System.Security.Cryptography.RNGCryptoServiceProvider())
-            {
-                rng.GetBytes(keyBytes);
-            }
             return new Dictionary<string, object>
             {
-                { "jwtSecret", Convert.ToBase64String(keyBytes) },
                 { "siteTitle", "UrDU Yoshlar Ittifoqi — Volontyorlar Platformasi" },
                 { "universityName", "Urganch davlat universiteti" },
                 { "heroTitle", "UrDU talabalari volontyorlik harakati — ezgulik va tashabbus markazi!" },
@@ -68,8 +65,8 @@ namespace UrduYoshlarServer
 
         public static List<Dictionary<string, object>> CreateUsers()
         {
-            string adminHash = SecurityHelper.HashPassword("Admin2026!");
-            string studentHash = SecurityHelper.HashPassword("Talaba2026!");
+            string adminHash = SecurityHelper.HashPassword(DemoAdminPassword);
+            string studentHash = SecurityHelper.HashPassword(DemoStudentPassword);
 
             return new List<Dictionary<string, object>>
             {
