@@ -48,6 +48,61 @@ def snapshot(action, source, destination, error=None):
         assert not proc.returncode, proc.stderr
 
 
+def fresh_production_checks(root, env, client, admin, ports, temp):
+    runtime = temp / "fresh-runtime"
+    (runtime / "data").mkdir(parents=True)
+    (runtime / "uploads").mkdir()
+    binary = ["dotnet", "server/bin/Debug/net10.0/UrduYoshlarServer.dll"]
+    password = base64.b64encode(os.urandom(24)).decode()
+    production = dict(env, URDU_ENV="production", URDU_RUNTIME_DIR=str(runtime),
+                      JWT_SECRET=base64.b64encode(os.urandom(32)).decode(),
+                      URDU_ADMIN_NAME="First Admin", URDU_ADMIN_EMAIL="first@example.org",
+                      URDU_ADMIN_PASSWORD=password)
+    def initialize(overrides=None):
+        return subprocess.run(binary + ["--init-production"], cwd=root, env=dict(production, **(overrides or {})), capture_output=True, timeout=30)
+    partial = data_marker = runtime / "data" / "events.json"
+    partial.write_text('[{"id":"preserve"}]')
+    assert initialize().returncode != 0 and partial.read_text() == '[{"id":"preserve"}]'
+    partial.unlink()
+    failed = initialize({"URDU_ADMIN_PASSWORD": "short"})
+    assert failed.returncode and not list((runtime / "data").glob("*.json"))
+    result = initialize()
+    assert result.returncode == 0, result.stderr
+    assert password.encode() not in result.stdout + result.stderr
+    data = runtime / "data"
+    users = json.loads((data / "users.json").read_text())
+    assert len(users) == 1 and users[0]["email"] == "first@example.org" and users[0]["role"] == "superadmin"
+    assert password not in (data / "users.json").read_text()
+    for path in data.glob("*.json"):
+        if path.name not in ("users.json", "settings.json"):
+            assert json.loads(path.read_text()) == []
+    before = {p.name: p.read_bytes() for p in data.glob("*.json")}
+    assert initialize().returncode != 0
+    assert before == {p.name: p.read_bytes() for p in data.glob("*.json")}
+    assert "jwtSecret" not in (data / "settings.json").read_text()
+    runtime_env = dict(production)
+    for name in ("URDU_ADMIN_PASSWORD", "URDU_ADMIN_EMAIL", "URDU_ADMIN_NAME"):
+        runtime_env.pop(name)
+    for _ in range(2):
+        proc = subprocess.Popen(binary + ports, env=runtime_env, cwd=root, stdout=subprocess.DEVNULL)
+        try:
+            for attempt in range(100):
+                assert proc.poll() is None
+                try:
+                    request(client, "/api/health")
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                raise RuntimeError("Fresh production startup timed out")
+            token = json.loads(request(admin, "/api/auth/login", {"email": "first@example.org", "password": password})[1])["token"]
+            assert json.loads(request(client, "/api/me", token=token)[1])["role"] == "superadmin"
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+    print("Fresh production initialization, safe retry and restart login: passed")
+
+
 def production_checks(root, env, client, admin, ports, runtime):
     binary = ["dotnet", "server/bin/Debug/net10.0/UrduYoshlarServer.dll"]
     production = dict(env, URDU_ENV="production", URDU_RUNTIME_DIR=str(runtime))
@@ -284,6 +339,20 @@ with tempfile.TemporaryDirectory(prefix="urdu-smoke-") as temporary:
             assert request(client, role_url, {"role": "admin"}, admin_token, "PUT")[0] == 200
             expect_status(403, lambda: request(client, role_url, {"role": "superadmin"}, token, "PUT"))
             assert request(client, role_url, {"role": "student"}, admin_token, "PUT")[0] == 200
+            request(client, role_url, {"status": "blocked"}, admin_token, "PUT")
+            expect_status(403, lambda: request(client, "/api/auth/login", {"email": registration["email"], "password": registration["password"]}))
+            expect_status(401, lambda: request(client, "/api/me", token=token))
+            request(client, role_url, {"status": "active"}, admin_token, "PUT")
+            news = json.loads(request(client, "/api/admin/news", {"title": "Test news", "body": "Body", "published": True}, admin_token)[1])
+            assert any(n["id"] == news["id"] for n in json.loads(request(client, "/api/public/bootstrap")[1])["news"])
+            request(client, "/api/admin/news/" + news["id"], {"title": "Updated"}, admin_token, "PUT")
+            request(client, "/api/admin/news/" + news["id"], token=admin_token, method="DELETE")
+            resource = json.loads(request(client, "/api/admin/resources", {"title": "Guide", "content": "Test"}, admin_token)[1])
+            assert any(x["id"] == resource["id"] for x in json.loads(request(client, "/api/public/bootstrap")[1])["resources"])
+            request(client, "/api/admin/resources/" + resource["id"], token=admin_token, method="DELETE")
+            msg = json.loads(request(client, "/api/messages", {"subject": "Test", "body": "Hello", "senderName": "Tester", "senderEmail": "t@example.org"})[1])
+            assert any(x["id"] == msg["id"] for x in json.loads(request(client, "/api/admin/messages", token=admin_token)[1]))
+            request(client, "/api/admin/messages/" + msg["id"] + "/reply", {"reply": "Answer"}, admin_token, "PUT")
             dangerous = '=SUM(1,2) "quoted"\nsecond line'
             assert request(client, role_url, {"fullName": dangerous, "faculty": "+1,2"}, admin_token, "PUT")[0] == 200
             exported = request(client, "/api/admin/users/export", token=admin_token)[1].decode("utf-8-sig")
@@ -298,9 +367,12 @@ with tempfile.TemporaryDirectory(prefix="urdu-smoke-") as temporary:
                 expect_status(400, lambda: request(client, "/api/admin/events/" + event["id"], bad, admin_token, "PUT"))
             event = json.loads(request(client, "/api/admin/events", {"title": "Zero reward", "hours": 0, "coins": 7, "capacity": 10, "status": "open"}, admin_token)[1])
             app = json.loads(request(client, "/api/events/" + event["id"] + "/apply", {}, token)[1])
+            public_events = json.loads(request(client, "/api/public/bootstrap")[1])["events"]
+            assert next(x for x in public_events if x["id"] == event["id"])["registeredCount"] == 1
             app_url = "/api/admin/applications/" + app["id"]
             before_certs = len(json.loads(request(client, "/api/me/certificates", token=token)[1]))
             before = json.loads(request(client, "/api/me", token=token)[1])
+            assert request(client, app_url, {"status": "approved"}, admin_token, "PUT")[0] == 200
             assert request(client, app_url, {"status": "completed"}, admin_token, "PUT")[0] == 200
             after = json.loads(request(client, "/api/me", token=token)[1])
             assert after["coins"] == before["coins"] + 7 and after["eventsCount"] == before["eventsCount"] + 1
@@ -332,6 +404,7 @@ with tempfile.TemporaryDirectory(prefix="urdu-smoke-") as temporary:
             assert next(x for x in market if x["id"] == item["id"])["stock"] == 2
             certificates = json.loads((root / "server/data/certificates.json").read_text(encoding="utf-8-sig"))
             code = certificates[0]["code"]
+            assert json.loads(request(client, "/api/certificates/verify?code=" + code)[1])["code"] == code
             status, png, headers = request(client, "/api/certificates/render?code=" + code + "&download=1")
             assert status == 200 and headers.get_content_type() == "image/png"
             assert headers.get("Content-Disposition", "").startswith("attachment;")
@@ -405,3 +478,4 @@ with tempfile.TemporaryDirectory(prefix="urdu-smoke-") as temporary:
     assert not invalid.exists()
     print("Offline backup, byte comparison, overwrite and corruption guards: passed")
     production_checks(root, env, client, admin, command[-2:], runtime)
+    fresh_production_checks(root, env, client, admin, command[-2:], Path(temporary))

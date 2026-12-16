@@ -271,13 +271,31 @@ namespace UrduYoshlarServer
         public List<Dictionary<string, object>> Orders { get; private set; }
         public Dictionary<string, object> Settings { get; private set; }
 
-        public Database(string dataDir, bool production = false)
+        public Database(string dataDir, bool production = false, Dictionary<string, object> initialAdmin = null)
         {
             _dataDir = dataDir;
             Directory.CreateDirectory(_dataDir);
             _lease = new FileStream(Path.Combine(_dataDir, ".lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             try
             {
+                if (initialAdmin != null)
+                {
+                    if (!production || Directory.EnumerateFileSystemEntries(_dataDir).Any(path => Path.GetFileName(path) != ".lock"))
+                        throw new InvalidOperationException("Initialization requires an empty data directory");
+                    Users = new List<Dictionary<string, object>> { initialAdmin };
+                    Events = new List<Dictionary<string, object>>();
+                    Applications = new List<Dictionary<string, object>>();
+                    News = new List<Dictionary<string, object>>();
+                    Resources = new List<Dictionary<string, object>>();
+                    Messages = new List<Dictionary<string, object>>();
+                    Certificates = new List<Dictionary<string, object>>();
+                    Logs = new List<Dictionary<string, object>>();
+                    MarketItems = new List<Dictionary<string, object>>();
+                    Orders = new List<Dictionary<string, object>>();
+                    Settings = SeedData.CreateSettings();
+                    Persist(SnapshotCollections());
+                    return;
+                }
                 RecoverTransaction();
                 if (production)
                     foreach (string name in Collections().Keys)

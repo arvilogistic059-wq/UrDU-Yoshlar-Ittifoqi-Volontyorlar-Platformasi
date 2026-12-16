@@ -6,6 +6,8 @@ Urganch davlat universiteti volontyorlari uchun talaba portali va admin boshqaru
 
 Ubuntu moslashtirish va deploy oldidan bajariladigan ishlar [kuzatuv ro‘yxatida](UBUNTU_DEPLOY_CHECKLIST.md) yuritiladi. Xavfsizlik va ma’lumotlar yaxlitligi bo‘yicha ochiq bandlar sabab joriy holat production uchun tayyor emas.
 
+Production systemd va nginx shablonlari [deploy ko‘rsatmasida](deploy/README.md) keltirilgan.
+
 ## Ubuntu’da ishga tushirish
 
 Ubuntu x86-64, .NET 10 SDK va DejaVu shriftlari kerak. Lokal demo uchun loyiha ildizida:
@@ -59,6 +61,26 @@ python3 server/snapshot.py restore /var/backups/urdu/initial /var/lib/urdu
 ```
 
 Skript 11 ta JSON to‘plami va yuklamalarni tekshiradi. SHA-256 ro‘yxati buzilishni aniqlashga yordam beradi. Zaxirani shifrlangan, kirishi cheklangan alohida joyda saqlang. Faqat ishonchli nusxani tiklang. Yakuniy papka yangi bo‘lishi shart. `.transaction.json` qolgan bo‘lsa, uni o‘chirmang. Serverni avval o‘sha konfiguratsiyada qayta ishga tushirib, jurnal tiklanganidan keyin to‘xtating. Tiklash ishlamasa, asl papkani saqlab, oldingi tekshirilgan nusxaga qayting.
+
+## Bo‘sh production bazasini yaratish
+
+Birinchi deployda bo‘sh runtime katalogi va birinchi administratorni yarating. Buyruq faqat bo‘sh `data/` katalogida ishlaydi va demo hisob yoki demo tadbirlarni qo‘shmaydi. Kataloglarni servis foydalanuvchisi o‘qib yoza oladigan qilib yarating.
+
+```bash
+umask 077
+mkdir -p /var/lib/urdu/data /var/lib/urdu/uploads
+export URDU_ENV=production URDU_RUNTIME_DIR=/var/lib/urdu
+read -rsp 'JWT_SECRET (openssl rand -base64 32) ' JWT_SECRET && echo
+export JWT_SECRET
+read -r -p 'Administrator ismi: ' URDU_ADMIN_NAME
+read -r -p 'Administrator email: ' URDU_ADMIN_EMAIL
+read -rsp 'Administrator paroli (kamida 16 belgi): ' URDU_ADMIN_PASSWORD && echo
+export URDU_ADMIN_NAME URDU_ADMIN_EMAIL URDU_ADMIN_PASSWORD
+dotnet run --project server/UrduYoshlarServer.csproj -- --init-production
+unset URDU_ADMIN_NAME URDU_ADMIN_EMAIL URDU_ADMIN_PASSWORD
+```
+
+JWT kalitini xavfsiz servis sozlamasida saqlang. Admin parolini doimiy servis muhitiga qo‘shmang. Mavjud bazani buyruq qayta yozmaydi. Uzilishdan keyin `.transaction.json` qolsa, uni o‘chirmang. Serverni shu runtime bilan qayta ishga tushirish jurnalni tiklaydi. Tiklash xatosida fayllarni saqlang va zaxiradan tiklang.
 
 ## Production uchun birinchi ko‘chirish
 

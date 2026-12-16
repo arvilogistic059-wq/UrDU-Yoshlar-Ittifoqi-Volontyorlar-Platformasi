@@ -38,7 +38,7 @@ namespace UrduYoshlarServer
         private static string _jwtSecret;
         private static bool _production;
 
-        private static void OpenRuntime(string rootDir, bool prepare)
+        private static void OpenRuntime(string rootDir, bool prepare, bool initialize = false)
         {
             string mode = Environment.GetEnvironmentVariable("URDU_ENV") ??
                 (Path.DirectorySeparatorChar == '/' ? "production" : "development");
@@ -63,7 +63,7 @@ namespace UrduYoshlarServer
             }
             else
             {
-                if (prepare || !String.IsNullOrEmpty(runtime) || !String.IsNullOrEmpty(Environment.GetEnvironmentVariable("JWT_SECRET")))
+                if (prepare || initialize || !String.IsNullOrEmpty(runtime) || !String.IsNullOrEmpty(Environment.GetEnvironmentVariable("JWT_SECRET")))
                     throw new InvalidOperationException("Production configuration requires URDU_ENV=production");
                 runtime = Path.Combine(rootDir, "server");
                 byte[] key = new byte[32];
@@ -72,7 +72,25 @@ namespace UrduYoshlarServer
             }
             _uploadsDir = Path.Combine(runtime, "uploads");
             Directory.CreateDirectory(_uploadsDir);
-            _db = new Database(Path.Combine(runtime, "data"), _production);
+            Dictionary<string, object> initialAdmin = null;
+            if (initialize)
+            {
+                string name = (Environment.GetEnvironmentVariable("URDU_ADMIN_NAME") ?? "").Trim();
+                string email = (Environment.GetEnvironmentVariable("URDU_ADMIN_EMAIL") ?? "").Trim().ToLowerInvariant();
+                string password = Environment.GetEnvironmentVariable("URDU_ADMIN_PASSWORD") ?? "";
+                if (name.Length == 0 || name.Length > 200 || email.Length > 254 || email.IndexOf('@') <= 0 || email.EndsWith("@") || email.Any(char.IsWhiteSpace))
+                    throw new InvalidOperationException("Set URDU_ADMIN_NAME and a valid URDU_ADMIN_EMAIL");
+                if (password.Trim().Length < 16 || password == _jwtSecret || password == SeedData.DemoAdminPassword || password == SeedData.DemoStudentPassword)
+                    throw new InvalidOperationException("Set an independent URDU_ADMIN_PASSWORD (16+ characters)");
+                initialAdmin = new Dictionary<string, object> {
+                    { "id", "usr_" + Guid.NewGuid().ToString("N") }, { "fullName", name }, { "email", email },
+                    { "passwordHash", SecurityHelper.HashPassword(password) }, { "role", "superadmin" },
+                    { "status", "active" }, { "studentId", "" }, { "faculty", "" }, { "course", "" },
+                    { "phone", "" }, { "telegram", "" }, { "hours", 0 }, { "coins", 0 }, { "eventsCount", 0 },
+                    { "bio", "" }, { "skills", new List<string>() }, { "avatarUrl", "" }, { "createdAt", DateTime.UtcNow.ToString("o") }
+                };
+            }
+            _db = new Database(Path.Combine(runtime, "data"), _production, initialAdmin);
             if (!_production) return;
             if (_jwtSecret == JsonHelper.Str(_db.Settings, "jwtSecret"))
                 throw new InvalidOperationException("Rotate the legacy JWT_SECRET");
@@ -253,6 +271,13 @@ namespace UrduYoshlarServer
                 rootDir = Directory.GetCurrentDirectory();
             }
 
+            if (args.Length == 1 && args[0] == "--init-production")
+            {
+                OpenRuntime(rootDir, false, true);
+                _db.Dispose();
+                Console.WriteLine("Production database initialized.");
+                return;
+            }
             if (args.Length == 1 && args[0] == "--prepare-production")
             {
                 OpenRuntime(rootDir, true);

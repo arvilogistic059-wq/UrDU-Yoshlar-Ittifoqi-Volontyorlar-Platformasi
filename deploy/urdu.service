@@ -1,0 +1,21 @@
+[Unit]
+Description=UrDU volunteers platform
+After=network.target
+
+[Service]
+Type=simple
+User=urdu
+Group=urdu
+WorkingDirectory=/opt/urdu
+EnvironmentFile=/etc/urdu/platform.env
+ExecStart=/usr/bin/dotnet /opt/urdu/server/publish/UrduYoshlarServer.dll 8080 8081
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/urdu
+
+[Install]
+WantedBy=multi-user.target

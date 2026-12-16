@@ -67,3 +67,6 @@
 - F05: QRCoder orqali SVG va A4 PNG ichidagi QR bir xil sozlanadigan tekshirish manzilini qaytaradi. Ubuntu’da zbar bilan ikkala ko‘rinish skanerlashdan o‘tdi. Brauzer ko‘rinishi avtomatlashtirilgan DOM sinovi bilan tekshirildi, ushbu chatda interaktiv brauzer mavjud emas edi.
 
 - F02: Nol soatli mukofot, qayta yakunlash va sertifikatning bir marta berilishi lokal sinovda tasdiqlandi. Foydalanuvchi production’da mock baza ishlatilmasligini bildirdi. Oldindan holati o‘zgartirilgan tarixiy yozuvlar migratsiyasi bu tasdiqqa kirmaydi.
+
+- Lokal Ubuntu 24.04 konteynerida publish, ikkala HTTPS proxy yo‘nalishi, nginx -t, systemd unit sintaksisi, bloklangan hisob, rollar, tadbir arizasi va mukofot, market, yangilik, resurs, xabar, CSV, sertifikat va QR tekshirildi. D02 va D06 sinovlarida jurnal tiklash va backup/restore tekshirildi.
+- Haqiqiy Ubuntu hostida systemd restart/journal, tashqi monitoring, domen, TLS sertifikat, servis foydalanuvchisi va yozish huquqlari hali tekshirilmagan. Yangi production bazasini yaratish va birinchi admin bilan kirish Ubuntu konteynerida tekshirildi.
