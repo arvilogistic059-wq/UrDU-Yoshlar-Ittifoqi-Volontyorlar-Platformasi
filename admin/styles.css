@@ -127,7 +127,7 @@ button, input, select, textarea { font-family: inherit; }
   top: 0;
   z-index: 50;
 }
-.content-wrap { padding: 24px 26px; display: grid; gap: 20px; }
+.content-wrap { padding: 24px 26px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; min-width: 0; }
 
 /* KPI & Cards */
 .kpi-grid {
@@ -159,7 +159,8 @@ button, input, select, textarea { font-family: inherit; }
   margin-bottom: 16px;
   flex-wrap: wrap;
 }
-.grid-2 { display: grid; grid-template-columns: 1.2fr 1fr; gap: 20px; }
+.grid-2 { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 20px; }
+.panel, .grid-2 > *, .kpi-grid > * { min-width: 0; }
 
 /* Buttons & Inputs */
 .btn {
@@ -244,7 +245,7 @@ button, input, select, textarea { font-family: inherit; }
 .form-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 
 /* Table */
-.table-wrap { overflow-x: auto; }
+.table-wrap { min-width: 0; max-width: 100%; overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; min-width: 680px; }
 th, td { padding: 12px 14px; text-align: left; border-bottom: 1px solid var(--border); font-size: 0.88rem; vertical-align: top; }
 th { background: #f8fafc; color: var(--muted); font-size: 0.76rem; text-transform: uppercase; font-weight: 700; }
@@ -314,7 +315,26 @@ th { background: #f8fafc; color: var(--muted); font-size: 0.76rem; text-transfor
 .toast.error { border-left-color: var(--danger); }
 
 @media (max-width: 960px) {
-  .admin-layout { grid-template-columns: 1fr; }
-  .sidebar { position: static; height: auto; }
-  .grid-2, .form-grid-2 { grid-template-columns: 1fr; }
+  .admin-layout { grid-template-columns: minmax(0, 1fr); }
+  .sidebar { position: static; height: auto; padding: 12px 16px; gap: 12px; }
+  .sidebar-brand { padding-bottom: 10px; margin-bottom: 10px; }
+  .nav-menu { display: flex; overflow-x: auto; padding-bottom: 4px; }
+  .nav-item { flex: 0 0 auto; white-space: nowrap; }
+  .sidebar > div:last-child { display: flex !important; flex-wrap: wrap; padding-top: 10px !important; }
+  .grid-2, .form-grid-2 { grid-template-columns: minmax(0, 1fr); }
+  .topbar { position: static; flex-wrap: wrap; }
+}
+@media (max-width: 600px) {
+  .login-shell { padding: 12px; }
+  .login-card { padding: 24px 18px; }
+  .content-wrap { padding: 16px 12px; gap: 14px; }
+  .topbar { padding: 12px 16px; }
+  .topbar > div { min-width: 0; overflow-wrap: anywhere; }
+  .topbar > div:last-child { flex-wrap: wrap; }
+  .panel { padding: 16px; }
+  .panel-head > * { min-width: 0; max-width: 100%; }
+  .input, .select, .textarea { max-width: 100%; min-width: 0; }
+  .modal-backdrop { padding: 12px; }
+  .modal-card { padding: 20px 16px; max-height: calc(100dvh - 24px); }
+  .toast-container { left: 12px; right: 12px; bottom: 12px; }
 }

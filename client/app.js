@@ -460,7 +460,7 @@ function renderRatingPage() {
     </section>
     <section class="section">
       <div class="container">
-        <div class="filters-bar" style="grid-template-columns: 1.5fr 1.5fr auto;">
+        <div class="filters-bar rating-filters">
           <input class="input" id="rSearch" placeholder="Talaba F.I.Sh. bo'yicha qidirish..." value="${esc(rf.q)}" oninput="updateRatingSearch(this.value)" />
           <select class="select" onchange="state.ratingFilter.faculty=this.value;renderRoute();">
             ${faculties.map(f => `<option ${rf.faculty === f ? "selected" : ""}>${esc(f)}</option>`).join("")}
@@ -840,7 +840,7 @@ function renderProfilePage() {
     ` : `<p style="color:var(--muted);">Hali birorta tadbirga ariza topshirmagansiz. <a href="#events" onclick="navigate('events')" style="color:var(--blue);font-weight:700;">Tadbirlarni ko'rish →</a></p>`;
   } else if (state.profileTab === "certificates") {
     tabContent = state.myCertificates.length ? `
-      <div style="display:grid;gap:18px;">
+      <div class="certificates-list">
         ${state.myCertificates.map(c => `
           <div>
             ${renderCertificateDocument(c, true)}
@@ -1598,6 +1598,7 @@ async function navigate(route) {
   state.route = route;
   window.location.hash = "#" + route;
   document.getElementById("navLinks").classList.remove("open");
+  document.getElementById("mobileMenuBtn").setAttribute("aria-expanded", "false");
   if (route === "rating") state.rating = await api("/api/rating");
   if (route === "events" || route === "home" || route === "market") await loadBootstrap();
   if (route === "profile" && state.user) await loadUserExtras();
@@ -1626,7 +1627,8 @@ document.getElementById("modalBackdrop").onclick = (e) => {
   if (e.target.id === "modalBackdrop") closeModal();
 };
 document.getElementById("mobileMenuBtn").onclick = () => {
-  document.getElementById("navLinks").classList.toggle("open");
+  const open = document.getElementById("navLinks").classList.toggle("open");
+  document.getElementById("mobileMenuBtn").setAttribute("aria-expanded", String(open));
 };
 document.addEventListener("click", (e) => {
   const a = e.target.closest("[data-route]");
